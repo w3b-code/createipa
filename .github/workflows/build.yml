@@ -1,0 +1,161 @@
+name: Build Anixart IPA
+
+# Одна кнопка: Actions → «Build Anixart IPA» → Run workflow.
+# Берёт код из приватного w3b-code/anixart, собирает неподписанный IPA
+# и загружает его в Releases того же приватного репозитория.
+#
+# Нужен секрет ANIXART_TOKEN (Settings → Secrets and variables → Actions):
+# fine-grained token только для w3b-code/anixart с правом Contents: Read and write.
+#
+# Логи запусков публичного репозитория видны всем, поэтому вывод сборки и тестов
+# пишется в файлы и наружу не печатается; при ошибке показываются только строки «error:».
+# IPA по умолчанию не прикладывается к запуску, а уходит только в приватный репозиторий.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Ветка, тег или коммит основного репозитория'
+        required: true
+        default: 'main'
+      run_checks:
+        description: 'Запустить тесты Core перед сборкой'
+        type: boolean
+        default: true
+      publish:
+        description: 'Загрузить IPA в Releases основного репозитория'
+        type: boolean
+        default: true
+      keep_artifact:
+        description: 'Приложить IPA к этому запуску (в публичном репозитории его сможет скачать любой)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-anixart
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: w3b-code/anixart
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Check token
+        env:
+          ANIXART_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          if [ -z "$ANIXART_TOKEN" ]; then
+            echo "::error::Секрет ANIXART_TOKEN не задан. Добавьте его в Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+
+      - name: Checkout main private repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+
+      - name: Verify project
+        working-directory: source
+        run: |
+          set -o pipefail
+          {
+            if [ -f tools/generate_project.py ]; then python3 tools/generate_project.py; fi
+            if [ -f tools/verify_project.py ]; then python3 tools/verify_project.py; fi
+          } > "$RUNNER_TEMP/verify.log" 2>&1 || { echo "::error::Проверка проекта не прошла"; grep -E "error|Missing|Invalid" "$RUNNER_TEMP/verify.log" | sed 's#.*/source/##' | head -20; exit 1; }
+          echo "Проверка проекта пройдена"
+
+      - name: Core tests
+        if: ${{ inputs.run_checks }}
+        working-directory: source
+        run: |
+          if swift test > "$RUNNER_TEMP/tests.log" 2>&1; then
+            echo "Тесты Core пройдены"
+          else
+            echo "::error::Тесты Core не прошли"
+            grep -E "error:|failed" "$RUNNER_TEMP/tests.log" | sed 's#.*/source/##' | head -30
+            exit 1
+          fi
+
+      - name: Build unsigned iPhone archive
+        working-directory: source
+        run: |
+          if xcodebuild -project AnixartIOS.xcodeproj -scheme AnixartIOS \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/AnixartIOS.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/AnixartDerivedData" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            archive > "$RUNNER_TEMP/xcodebuild.log" 2>&1; then
+            echo "Архив собран"
+          else
+            echo "::error::Сборка не прошла"
+            grep -E ": error:" "$RUNNER_TEMP/xcodebuild.log" | sed 's#.*/source/##' | sort -u | head -40
+            exit 1
+          fi
+
+      - name: Package and verify IPA
+        id: package
+        run: |
+          set -euo pipefail
+          mkdir -p dist/Payload
+          ditto "$RUNNER_TEMP/AnixartIOS.xcarchive/Products/Applications/AnixartIOS.app" dist/Payload/AnixartIOS.app
+          /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' dist/Payload/AnixartIOS.app/Info.plist | grep -qx iphoneos
+          lipo dist/Payload/AnixartIOS.app/AnixartIOS -verify_arch arm64
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/Payload/AnixartIOS.app/Info.plist)
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/Payload/AnixartIOS.app/Info.plist)
+          cd dist
+          zip -qry "Anixart-${VERSION}-unsigned.ipa" Payload
+          shasum -a 256 "Anixart-${VERSION}-unsigned.ipa" > SHA256SUMS.txt
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git -C "$GITHUB_WORKSPACE/source" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Собран Anixart $VERSION ($BUILD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attach IPA to this run
+        if: ${{ inputs.keep_artifact }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Anixart-${{ steps.package.outputs.version }}-unsigned
+          path: |
+            dist/*.ipa
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload IPA to main repository Releases
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+          VERSION: ${{ steps.package.outputs.version }}
+          BUILD: ${{ steps.package.outputs.build }}
+          SHA: ${{ steps.package.outputs.sha }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          IPA="dist/Anixart-${VERSION}-unsigned.ipa"
+          NOTES="source/docs/RELEASE_${VERSION}.md"
+          if [ ! -f "$NOTES" ]; then
+            NOTES="$RUNNER_TEMP/notes.md"
+            printf 'Anixart %s (%s).\n\nНеподписанный IPA: подпишите перед установкой.\n' "$VERSION" "$BUILD" > "$NOTES"
+          fi
+          if gh release view "$TAG" --repo "$SOURCE_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" dist/SHA256SUMS.txt --repo "$SOURCE_REPO" --clobber > /dev/null
+          else
+            gh release create "$TAG" "$IPA" dist/SHA256SUMS.txt --repo "$SOURCE_REPO" \
+              --target "$SHA" --title "Anixart ${VERSION}" --latest --notes-file "$NOTES" > /dev/null
+          fi
+          echo "IPA $VERSION ($BUILD) загружен в Releases основного репозитория" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up
+        if: always()
+        run: rm -rf source dist "$RUNNER_TEMP"/*.log
