@@ -44,7 +44,7 @@ env:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - name: Check token
         env:
@@ -63,6 +63,24 @@ jobs:
           token: ${{ secrets.ANIXART_TOKEN }}
           path: source
           persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: source/torrent/go.mod
+          cache: false
+
+      - name: Build native frameworks (torrent engine, VLC)
+        working-directory: source
+        run: |
+          if [ ! -f tools/build_native_deps.py ]; then echo "Нативные зависимости не нужны"; exit 0; fi
+          if python3 tools/build_native_deps.py > "$RUNNER_TEMP/native.log" 2>&1; then
+            echo "Нативные фреймворки собраны"
+          else
+            echo "::error::Не удалось собрать нативные фреймворки"
+            grep -iE "error|fail" "$RUNNER_TEMP/native.log" | sed 's#.*/source/##' | head -20
+            exit 1
+          fi
 
       - name: Verify project
         working-directory: source
