@@ -1,0 +1,39 @@
+name: Update release notes
+
+# Подтягивает описания выпусков из docs/RELEASE_*.md основного репозитория
+# и помечает нерабочие сборки из docs/BROKEN_RELEASES (название + удаление IPA).
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main private repository
+        uses: actions/checkout@v4
+        with:
+          repository: w3b-code/anixart
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Sync notes and mark broken releases
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+          R: w3b-code/anixart
+        run: |
+          set -u
+          for f in source/docs/RELEASE_*.md; do
+            v=${f##*/RELEASE_}; v=${v%.md}
+            gh release view "v$v" --repo "$R" >/dev/null 2>&1 && gh release edit "v$v" --repo "$R" --notes-file "$f" >/dev/null && echo "notes v$v"
+          done
+          [ -f source/docs/BROKEN_RELEASES ] || exit 0
+          while read -r v; do
+            [ -n "$v" ] || continue
+            gh release view "v$v" --repo "$R" >/dev/null 2>&1 || continue
+            gh release edit "v$v" --repo "$R" --title "Anixart $v — не устанавливается" --latest=false >/dev/null
+            for a in $(gh release view "v$v" --repo "$R" --json assets -q '.assets[].name'); do gh release delete-asset "v$v" "$a" --repo "$R" -y; done
+            echo "broken v$v"
+          done < source/docs/BROKEN_RELEASES
