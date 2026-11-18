@@ -129,6 +129,10 @@ jobs:
           ditto "$RUNNER_TEMP/AnixartIOS.xcarchive/Products/Applications/AnixartIOS.app" dist/Payload/AnixartIOS.app
           /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' dist/Payload/AnixartIOS.app/Info.plist | grep -qx iphoneos
           lipo dist/Payload/AnixartIOS.app/AnixartIOS -verify_arch arm64
+          # Системные Swift-библиотеки, которых нет в старых iOS: приложение с ними не запустится.
+          if otool -L dist/Payload/AnixartIOS.app/AnixartIOS | grep -E "/usr/lib/swift/libswift(WebKit|SwiftUICore)\.dylib"; then
+            echo "::error::Приложение ссылается на библиотеку, которой нет в старых iOS (см. строку выше)"; exit 1
+          fi
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/Payload/AnixartIOS.app/Info.plist)
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/Payload/AnixartIOS.app/Info.plist)
           cd dist
