@@ -1,0 +1,47 @@
+name: Anixart API probe
+
+# Показывает структуру ответов сервера Anixart (без входа в аккаунт, только публичные данные).
+on:
+  workflow_dispatch:
+    inputs:
+      paths:
+        description: 'Пути через пробел, например profile/1 collection/all/profile/1/0'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe
+        env:
+          PATHS: ${{ inputs.paths }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          def shape(v, depth=0):
+              if isinstance(v, dict):
+                  return {k: shape(x, depth + 1) for k, x in list(v.items())[:60]} if depth < 4 else '{…}'
+              if isinstance(v, list):
+                  return [shape(v[0], depth + 1), f'…{len(v)}'] if v else []
+              if isinstance(v, str):
+                  return v[:40]
+              return v
+          for path in os.environ['PATHS'].split():
+              method = 'GET'
+              if path.startswith('POST:'):
+                  method, path = 'POST', path[5:]
+              url = 'https://api-s.anixsekai.com/' + path
+              req = urllib.request.Request(url, method=method, data=b'{}' if method == 'POST' else None,
+                                           headers={'User-Agent': 'AnixartApp/9.0', 'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      body = json.loads(r.read())
+                  print('=====', method, path)
+                  print(json.dumps(shape(body), ensure_ascii=False, indent=1)[:6000])
+              except Exception as e:
+                  print('=====', path, 'ERROR', e)
+          PY
