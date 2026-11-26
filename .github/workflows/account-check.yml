@@ -1,0 +1,91 @@
+name: Account features check
+
+# Проверка функций, которым нужен вход (тестовый аккаунт из секретов TEST_LOGIN / TEST_PASSWORD).
+# Логи репозитория публичные: печатаются только коды ответов и признаки, без токена, почты и личных данных.
+# Всё, что меняется в аккаунте (коллекция, подписка, инкогнито), возвращается обратно.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check
+        env:
+          TEST_LOGIN: ${{ secrets.TEST_LOGIN }}
+          TEST_PASSWORD: ${{ secrets.TEST_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.parse, urllib.request
+          API = 'https://api-s.anixsekai.com/'
+          def call(path, method='GET', token=None, json_body=None, form=None, query=None):
+              q = dict(query or {})
+              if token: q['token'] = token
+              url = API + path + ('?' + urllib.parse.urlencode(q) if q else '')
+              data, headers = None, {'User-Agent': 'AnixartIOS/0.1', 'Accept': 'application/json'}
+              if json_body is not None: data = json.dumps(json_body).encode(); headers['Content-Type'] = 'application/json; charset=utf-8'
+              if form is not None: data = urllib.parse.urlencode(form).encode(); headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=utf-8'
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, data=data, method=method, headers=headers), timeout=20) as r:
+                      raw = r.read()
+                  try: return json.loads(raw)
+                  except Exception: return {'code': 'not-json', 'http': 200}
+              except urllib.error.HTTPError as e:
+                  return {'code': 'http-%d' % e.code}
+              except Exception as e:
+                  return {'code': 'error ' + type(e).__name__}
+          def show(label, r, *keys):
+              extra = {k: r.get(k) for k in keys if isinstance(r, dict) and k in r}
+              print(f'{label}: code={r.get("code")}', extra if extra else '')
+          if not os.environ.get('TEST_LOGIN'):
+              print('Секреты TEST_LOGIN / TEST_PASSWORD не заданы'); raise SystemExit(1)
+          r = call('auth/signIn', 'POST', form={'login': os.environ['TEST_LOGIN'], 'password': os.environ['TEST_PASSWORD']})
+          token = (r.get('profileToken') or r.get('profile_token') or {}).get('token')
+          if not token: print('Вход не удался, code =', r.get('code')); raise SystemExit(1)
+          print('::add-mask::' + token)
+          me = (r.get('profile') or {}).get('id')
+          print('Вход: ok')
+          p = call(f'profile/{me}', token=token).get('profile', {})
+          print('Профиль: поля', {k: (k in p) for k in ('last_activity_time', 'is_incognito', 'votes', 'collections_preview', 'badges_preview')})
+          show('Оценки sort=1', call(f'profile/vote/release/voted/{me}/0', token=token, query={'sort': 1}), 'total_count')
+          show('История никнейма', call(f'profile/login/history/all/{me}/0', token=token), 'total_count')
+          h = call(f'profile/login/history/all/{me}/0', token=token).get('content') or []
+          if h: print('  ключи записи истории:', sorted(h[0].keys()))
+          for status in (1, 2, 3, 4, 5):
+              show(f'Список {status} (экспорт)', call(f'profile/list/all/{me}/{status}/0', token=token, query={'sort': 1, 'filter_announce': 0}), 'total_count')
+          # Коллекции
+          c = call('collectionMy/create', 'POST', token=token, json_body={'title': 'Проверка приложения', 'description': 'временная', 'is_private': True, 'releases': [1]})
+          cid = (c.get('collection') or {}).get('id')
+          show('Создание коллекции', c); print('  id создан:', bool(cid))
+          if cid:
+              show('Редактирование коллекции', call(f'collectionMy/edit/{cid}', 'POST', token=token, json_body={'title': 'Проверка приложения 2', 'description': '', 'is_private': True, 'releases': [1, 2]}))
+              rel = call(f'collection/{cid}/releases/0', token=token); print('  релизов после редактирования:', len(rel.get('content') or []))
+              show('Добавление релиза', call(f'collectionMy/release/add/{cid}', token=token, query={'release_id': 3}))
+              d = call(f'collectionMy/delete/{cid}', token=token); show('Удаление коллекции GET', d)
+              if d.get('code') != 0: show('Удаление коллекции POST', call(f'collectionMy/delete/{cid}', 'POST', token=token))
+          # Каналы
+          feed = call('feed/latest/all/0', token=token).get('content') or []
+          ch = next(((a.get('channel') or {}).get('id') for a in feed if (a.get('channel') or {}).get('id')), None)
+          if ch:
+              info = call(f'channel/{ch}', token=token); was = (info.get('channel') or {}).get('is_subscribed')
+              show('Канал', info); print('  подписан до проверки:', was)
+              action = 'unsubscribe' if was else 'subscribe'
+              s1 = call(f'channel/{action}/{ch}', token=token); show(f'{action} GET', s1)
+              if s1.get('code') != 0: s1 = call(f'channel/{action}/{ch}', 'POST', token=token); show(f'{action} POST', s1)
+              print('  после:', (call(f'channel/{ch}', token=token).get('channel') or {}).get('is_subscribed'))
+              back = 'subscribe' if was else 'unsubscribe'
+              show(f'возврат {back} GET', call(f'channel/{back}/{ch}', token=token))
+              print('  вернулось:', (call(f'channel/{ch}', token=token).get('channel') or {}).get('is_subscribed') == was)
+          show('Подписки', call('channel/subscription/all/0', token=token), 'total_count')
+          show('Поиск каналов', call('search/channels/0', 'POST', token=token, json_body={'query': 'аниме'}), 'total_count')
+          # Инкогнито
+          before = call(f'profile/{me}', token=token).get('profile', {}).get('is_incognito')
+          show('Инкогнито вкл', call('profile/preference/privacy/incognito/edit', 'POST', token=token, json_body={'permission': 1}))
+          print('  is_incognito:', call(f'profile/{me}', token=token).get('profile', {}).get('is_incognito'))
+          show('Инкогнито выкл', call('profile/preference/privacy/incognito/edit', 'POST', token=token, json_body={'permission': 0}))
+          print('  is_incognito:', call(f'profile/{me}', token=token).get('profile', {}).get('is_incognito'))
+          if before: call('profile/preference/privacy/incognito/edit', 'POST', token=token, json_body={'permission': 1})
+          PY
