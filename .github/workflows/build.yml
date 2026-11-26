@@ -104,6 +104,19 @@ jobs:
             exit 1
           fi
 
+      - name: Launch check on simulator
+        if: ${{ inputs.run_checks }}
+        working-directory: source
+        run: |
+          if [ ! -f tools/check_skip_track_simulator.py ]; then exit 0; fi
+          if python3 tools/check_skip_track_simulator.py > "$RUNNER_TEMP/launch.log" 2>&1; then
+            echo "Приложение запускается на симуляторе"
+          else
+            echo "::error::Приложение не собралось или не запустилось на симуляторе"
+            grep -E "error:|FAIL|Library not loaded|termination|reason" "$RUNNER_TEMP/launch.log" | sed 's#.*/source/##' | head -40
+            exit 1
+          fi
+
       - name: Build unsigned iPhone archive
         working-directory: source
         run: |
