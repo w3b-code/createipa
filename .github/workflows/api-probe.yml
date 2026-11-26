@@ -7,6 +7,10 @@ on:
       paths:
         description: 'Пути через пробел, например profile/1 collection/all/profile/1/0'
         required: true
+      brief:
+        description: 'Коротко: у списков только id/название/дата'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,6 +23,7 @@ jobs:
       - name: Probe
         env:
           PATHS: ${{ inputs.paths }}
+          BRIEF: ${{ inputs.brief && '1' || '' }}
         run: |
           python3 - <<'PY'
           import json, os, urllib.request
@@ -26,6 +31,8 @@ jobs:
               if isinstance(v, dict):
                   return {k: shape(x, depth + 1) for k, x in list(v.items())[:60]} if depth < 4 else '{…}'
               if isinstance(v, list):
+                  if os.environ.get('BRIEF') and v and isinstance(v[0], dict):
+                      return [{k: str(x.get(k))[:30] for k in ('id', 'title', 'title_ru', 'creation_date', 'favorites_count', 'grade') if k in x} for x in v[:4]] + [f'…{len(v)}']
                   return [shape(v[0], depth + 1), f'…{len(v)}'] if v else []
               if isinstance(v, str):
                   return v[:40]
