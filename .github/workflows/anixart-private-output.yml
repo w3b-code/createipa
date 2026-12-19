@@ -10,6 +10,15 @@ on:
       recipient:
         description: age public key for the encrypted IPA
         required: true
+      release_tag:
+        description: Optional version tag in the private repository (vX.Y.Z)
+        required: false
+      expected_build:
+        description: Expected CFBundleVersion when promoting (e.g. 91)
+        required: false
+      expected_main:
+        description: Existing private main SHA; the promotion must fast-forward it
+        required: false
 
 permissions:
   contents: read
@@ -28,6 +37,9 @@ jobs:
     env:
       SOURCE_SHA: ${{ inputs.source_sha }}
       AGE_RECIPIENT: ${{ inputs.recipient }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      EXPECTED_BUILD: ${{ inputs.expected_build }}
+      EXPECTED_MAIN: ${{ inputs.expected_main }}
     steps:
       - name: Validate inputs
         env:
@@ -36,6 +48,12 @@ jobs:
           set -euo pipefail
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Provide a full source commit SHA."; exit 1; }
           [[ "$AGE_RECIPIENT" =~ ^age1[0-9a-z]{58}$ ]] || { echo "::error::Provide a valid age public recipient."; exit 1; }
+          if [[ -n "$RELEASE_TAG$EXPECTED_BUILD$EXPECTED_MAIN" ]]; then
+            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$EXPECTED_BUILD" =~ ^[0-9]+$ && "$EXPECTED_MAIN" =~ ^[0-9a-f]{40}$ ]] || {
+              echo "::error::Release tagging requires a version tag, build number and expected main SHA."
+              exit 1
+            }
+          fi
           [[ -n "$CHECKOUT_TOKEN" ]] || { echo "::error::The existing ANIXART_TOKEN secret is unavailable."; exit 1; }
           mkdir -p "$RUNNER_TEMP/anixart-private-logs" "$RUNNER_TEMP/anixart-sealed"
           echo "DIAGNOSTICS=$RUNNER_TEMP/anixart-private-logs" >> "$GITHUB_ENV"
@@ -105,6 +123,10 @@ jobs:
           {
             app="$RUNNER_TEMP/AnixartIOS.xcarchive/Products/Applications/AnixartIOS.app"
             /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist" | grep -qx iphoneos
+            if [[ -n "$RELEASE_TAG" ]]; then
+              /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" | grep -Fxq "${RELEASE_TAG#v}"
+              /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -Fxq "$EXPECTED_BUILD"
+            fi
             lipo "$app/AnixartIOS" -verify_arch arm64
             otool -L "$app/AnixartIOS" > "$raw-linked-libraries.txt"
             if grep -Eq '/usr/lib/swift/libswift(WebKit|SwiftUICore)\.dylib' "$raw-linked-libraries.txt"; then
@@ -148,3 +170,57 @@ jobs:
       - name: Remove private working files
         if: always()
         run: rm -rf -- "${{ github.workspace }}/source" "$RUNNER_TEMP/anixart-unsealed" "$RUNNER_TEMP/anixart-private-logs" "$RUNNER_TEMP/anixart-sealed"
+
+  promote:
+    name: Tag and fast-forward private Anixart
+    if: inputs.release_tag != ''
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Apply the tested commit to private main and tag it
+        shell: bash
+        env:
+          ANIXART_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          EXPECTED_MAIN: ${{ inputs.expected_main }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$EXPECTED_MAIN" =~ ^[0-9a-f]{40}$ && "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ -n "$ANIXART_TOKEN" ]] || { echo "::error::The checkout token is unavailable."; exit 1; }
+          stage="$(mktemp -d)"
+          trap 'rm -rf -- "$stage"' EXIT
+          umask 077
+          cat >"$stage/askpass" <<'ASKPASS'
+          #!/bin/sh
+          printf '%s\n' "$ANIXART_TOKEN"
+          ASKPASS
+          chmod 700 "$stage/askpass"
+          export GIT_ASKPASS="$stage/askpass" GIT_TERMINAL_PROMPT=0
+          git init -q "$stage/repo"
+          cd "$stage/repo"
+          git remote add origin https://x-access-token@github.com/w3b-code/anixart.git
+          git -c credential.helper= fetch -q --no-tags origin refs/heads/main:refs/remotes/origin/main \
+            refs/heads/fix/0.9.8-files-characters:refs/remotes/origin/candidate >/dev/null 2>&1 || {
+              echo "::error::Cannot read private main and the release candidate with the existing token."
+              exit 1
+            }
+          test "$(git rev-parse refs/remotes/origin/main)" = "$EXPECTED_MAIN" || {
+            echo "::error::Private main changed since this build was submitted. No refs were changed."
+            exit 1
+          }
+          test "$(git rev-parse refs/remotes/origin/candidate)" = "$SOURCE_SHA" || {
+            echo "::error::The release candidate changed while building. No refs were changed."
+            exit 1
+          }
+          git merge-base --is-ancestor "$EXPECTED_MAIN" "$SOURCE_SHA" || {
+            echo "::error::Promotion would not be a fast-forward. No refs were changed."
+            exit 1
+          }
+          git -c credential.helper= push --quiet --atomic origin "$SOURCE_SHA:refs/heads/main" \
+            "$SOURCE_SHA:refs/tags/$RELEASE_TAG" >/dev/null 2>&1 || {
+              echo "::error::The private branch and tag update was rejected (permissions, conflict, or a concurrent change)."
+              exit 1
+            }
+          printf 'Promoted the tested commit and created %s in the private repository.\n' "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
