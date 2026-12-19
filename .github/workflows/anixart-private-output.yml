@@ -1,0 +1,150 @@
+name: Build Anixart IPA (private output)
+run-name: Anixart IPA · private output
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Commit SHA from the private Anixart repository
+        required: true
+      recipient:
+        description: age public key for the encrypted IPA
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: anixart-private-output
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      AGE_RECIPIENT: ${{ inputs.recipient }}
+    steps:
+      - name: Validate inputs
+        env:
+          CHECKOUT_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Provide a full source commit SHA."; exit 1; }
+          [[ "$AGE_RECIPIENT" =~ ^age1[0-9a-z]{58}$ ]] || { echo "::error::Provide a valid age public recipient."; exit 1; }
+          [[ -n "$CHECKOUT_TOKEN" ]] || { echo "::error::The existing ANIXART_TOKEN secret is unavailable."; exit 1; }
+          mkdir -p "$RUNNER_TEMP/anixart-private-logs" "$RUNNER_TEMP/anixart-sealed"
+          echo "DIAGNOSTICS=$RUNNER_TEMP/anixart-private-logs" >> "$GITHUB_ENV"
+          echo "SEALED=$RUNNER_TEMP/anixart-sealed" >> "$GITHUB_ENV"
+      - name: Checkout private source at the requested commit
+        uses: actions/checkout@v4
+        with:
+          repository: w3b-code/anixart
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Verify the source commit
+        working-directory: source
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: source/torrent/go.mod
+          cache: false
+      - name: Set up encryption
+        run: |
+          set -euo pipefail
+          GOBIN="$RUNNER_TEMP/anixart-bin" go install filippo.io/age/cmd/age@v1.2.1
+      - name: Test Go media engine
+        working-directory: source/torrent
+        run: go test -tags "disable_libutp nosqlite" ./... > "$DIAGNOSTICS/go-tests.log" 2>&1
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test web client
+        working-directory: source
+        run: node --test web/tests/*.mjs > "$DIAGNOSTICS/web-tests.log" 2>&1
+      - name: Build native frameworks
+        working-directory: source
+        run: python3 tools/build_native_deps.py > "$DIAGNOSTICS/native.log" 2>&1
+      - name: Verify project
+        working-directory: source
+        run: |
+          set -euo pipefail
+          {
+            python3 tools/generate_project.py
+            python3 tools/verify_project.py
+          } > "$DIAGNOSTICS/project.log" 2>&1
+      - name: Test Swift Core
+        working-directory: source
+        run: swift test > "$DIAGNOSTICS/swift-tests.log" 2>&1
+      - name: Check iOS simulator launch
+        working-directory: source
+        run: python3 tools/check_skip_track_simulator.py > "$DIAGNOSTICS/simulator.log" 2>&1
+      - name: Build unsigned iPhone archive
+        working-directory: source
+        run: |
+          set -euo pipefail
+          xcodebuild -project AnixartIOS.xcodeproj -scheme AnixartIOS \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/AnixartIOS.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/AnixartDerivedData" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            archive > "$DIAGNOSTICS/xcodebuild.log" 2>&1
+      - name: Verify and encrypt IPA
+        run: |
+          set -euo pipefail
+          raw="$RUNNER_TEMP/anixart-unsealed"
+          mkdir -p "$raw/Payload"
+          {
+            app="$RUNNER_TEMP/AnixartIOS.xcarchive/Products/Applications/AnixartIOS.app"
+            /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist" | grep -qx iphoneos
+            lipo "$app/AnixartIOS" -verify_arch arm64
+            otool -L "$app/AnixartIOS" > "$raw-linked-libraries.txt"
+            if grep -Eq '/usr/lib/swift/libswift(WebKit|SwiftUICore)\.dylib' "$raw-linked-libraries.txt"; then
+              echo "The application links a library unavailable on older iOS versions."
+              exit 1
+            fi
+            ditto "$app" "$raw/Payload/AnixartIOS.app"
+            cd "$raw"
+            zip -qry Anixart-unsigned.ipa Payload
+            "$RUNNER_TEMP/anixart-bin/age" --encrypt --recipient "$AGE_RECIPIENT" \
+              --output "$SEALED/Anixart-unsigned.ipa.age" Anixart-unsigned.ipa
+          } > "$DIAGNOSTICS/package.log" 2>&1
+          echo "Unsigned IPA verified and encrypted. No plaintext IPA was uploaded." >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain encrypted IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: anixart-ipa-encrypted-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/anixart-sealed/Anixart-unsigned.ipa.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Encrypt failure diagnostics
+        id: diagnostics
+        if: failure()
+        run: |
+          set -euo pipefail
+          age_bin="$RUNNER_TEMP/anixart-bin/age"
+          if ! [[ -x "$age_bin" && -d "$DIAGNOSTICS" ]]; then exit 0; fi
+          tar -C "$DIAGNOSTICS" -czf - . | "$age_bin" --encrypt --recipient "$AGE_RECIPIENT" \
+            --output "$SEALED/diagnostics.tar.gz.age"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Retain encrypted diagnostics
+        if: failure() && steps.diagnostics.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: anixart-diagnostics-encrypted-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/anixart-sealed/diagnostics.tar.gz.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Remove private working files
+        if: always()
+        run: rm -rf -- "${{ github.workspace }}/source" "$RUNNER_TEMP/anixart-unsealed" "$RUNNER_TEMP/anixart-private-logs" "$RUNNER_TEMP/anixart-sealed"
