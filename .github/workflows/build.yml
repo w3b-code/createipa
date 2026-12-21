@@ -8,10 +8,12 @@ name: Build Anixart IPA
 # fine-grained token только для w3b-code/anixart с правом Contents: Read and write.
 #
 # Логи запусков публичного репозитория видны всем, поэтому вывод сборки и тестов
-# пишется в файлы и наружу не печатается; при ошибке показываются только строки «error:».
-# IPA по умолчанию не прикладывается к запуску, а уходит только в приватный репозиторий.
+# пишется в файлы и наружу не печатается.
+# IPA никогда не прикладывается к запуску, а уходит только в приватный репозиторий.
 
 on:
+  push:
+    branches: [build/anixart-speed-ce6f0a2]
   workflow_dispatch:
     inputs:
       ref:
@@ -26,10 +28,6 @@ on:
         description: 'Загрузить IPA в Releases основного репозитория'
         type: boolean
         default: true
-      keep_artifact:
-        description: 'Приложить IPA к этому запуску (в публичном репозитории его сможет скачать любой)'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -40,6 +38,7 @@ concurrency:
 
 env:
   SOURCE_REPO: w3b-code/anixart
+  SOURCE_REF: ${{ github.event_name == 'push' && 'ce6f0a29c14effa1b2439cdff03b58e2fb46144b' || inputs.ref }}
 
 jobs:
   build:
@@ -54,15 +53,24 @@ jobs:
             echo "::error::Секрет ANIXART_TOKEN не задан. Добавьте его в Settings → Secrets and variables → Actions."
             exit 1
           fi
+          [[ "$(GH_TOKEN="$ANIXART_TOKEN" gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" == true ]] || {
+            echo "::error::Не удалось подтвердить, что основной репозиторий приватный."
+            exit 1
+          }
 
       - name: Checkout main private repository
         uses: actions/checkout@v4
         with:
           repository: ${{ env.SOURCE_REPO }}
-          ref: ${{ inputs.ref }}
+          ref: ${{ env.SOURCE_REF }}
           token: ${{ secrets.ANIXART_TOKEN }}
           path: source
           persist-credentials: false
+
+      - name: Verify the exact test commit
+        if: github.event_name == 'push'
+        working-directory: source
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -78,7 +86,6 @@ jobs:
             echo "Нативные фреймворки собраны"
           else
             echo "::error::Не удалось собрать нативные фреймворки"
-            grep -iE "error|fail" "$RUNNER_TEMP/native.log" | sed 's#.*/source/##' | head -20
             exit 1
           fi
 
@@ -89,23 +96,22 @@ jobs:
           {
             if [ -f tools/generate_project.py ]; then python3 tools/generate_project.py; fi
             if [ -f tools/verify_project.py ]; then python3 tools/verify_project.py; fi
-          } > "$RUNNER_TEMP/verify.log" 2>&1 || { echo "::error::Проверка проекта не прошла"; grep -E "error|Missing|Invalid" "$RUNNER_TEMP/verify.log" | sed 's#.*/source/##' | head -20; exit 1; }
+          } > "$RUNNER_TEMP/verify.log" 2>&1 || { echo "::error::Проверка проекта не прошла"; exit 1; }
           echo "Проверка проекта пройдена"
 
       - name: Core tests
-        if: ${{ inputs.run_checks }}
+        if: github.event_name == 'push' || inputs.run_checks
         working-directory: source
         run: |
           if swift test > "$RUNNER_TEMP/tests.log" 2>&1; then
             echo "Тесты Core пройдены"
           else
             echo "::error::Тесты Core не прошли"
-            grep -E "error:|failed" "$RUNNER_TEMP/tests.log" | sed 's#.*/source/##' | head -30
             exit 1
           fi
 
       - name: Launch check on simulator
-        if: ${{ inputs.run_checks }}
+        if: github.event_name == 'push' || inputs.run_checks
         working-directory: source
         run: |
           if [ ! -f tools/check_skip_track_simulator.py ]; then exit 0; fi
@@ -113,9 +119,24 @@ jobs:
             echo "Приложение запускается на симуляторе"
           else
             echo "::error::Приложение не собралось или не запустилось на симуляторе"
-            grep -E "error:|FAIL|Library not loaded|termination|reason" "$RUNNER_TEMP/launch.log" | sed 's#.*/source/##' | head -40
             exit 1
           fi
+
+      - name: Check live speed changes on HLS
+        if: github.event_name == 'push'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          if ! swiftc -parse-as-library Sources/Core/*.swift tools/check_native_player.swift -o "$RUNNER_TEMP/check-native-player" > "$RUNNER_TEMP/speed-compile.log" 2>&1; then
+            echo "::error::Не удалось скомпилировать проверку скорости"
+            exit 1
+          fi
+          "$RUNNER_TEMP/check-native-player" > "$RUNNER_TEMP/speed-test.log" 2>&1 || {
+            grep -E '^PASS: live rate (1|1\.5|2), advancing after [0-9]+ ms$' "$RUNNER_TEMP/speed-test.log" || true
+            echo "::error::Проверка HLS не прошла"
+            exit 1
+          }
+          grep -E '^PASS: live rate (1|1\.5|2), advancing after [0-9]+ ms$' "$RUNNER_TEMP/speed-test.log"
 
       - name: Build unsigned iPhone archive
         working-directory: source
@@ -130,7 +151,6 @@ jobs:
             echo "Архив собран"
           else
             echo "::error::Сборка не прошла"
-            grep -E ": error:" "$RUNNER_TEMP/xcodebuild.log" | sed 's#.*/source/##' | sort -u | head -40
             exit 1
           fi
 
@@ -150,25 +170,36 @@ jobs:
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/Payload/AnixartIOS.app/Info.plist)
           cd dist
           zip -qry "Anixart-${VERSION}-unsigned.ipa" Payload
+          unzip -tq "Anixart-${VERSION}-unsigned.ipa" >/dev/null
           shasum -a 256 "Anixart-${VERSION}-unsigned.ipa" > SHA256SUMS.txt
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "build=$BUILD" >> "$GITHUB_OUTPUT"
           echo "sha=$(git -C "$GITHUB_WORKSPACE/source" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "Собран Anixart $VERSION ($BUILD)" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Attach IPA to this run
-        if: ${{ inputs.keep_artifact }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: Anixart-${{ steps.package.outputs.version }}-unsigned
-          path: |
-            dist/*.ipa
-            dist/SHA256SUMS.txt
-          if-no-files-found: error
-          retention-days: 7
+      - name: Save test IPA in a private release draft
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+          VERSION: ${{ steps.package.outputs.version }}
+          SHA: ${{ steps.package.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" == "$SOURCE_REF" ]]
+          [[ "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" == true ]]
+          TAG="test-speed-${SHA:0:7}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" "dist/Anixart-${VERSION}-unsigned.ipa" dist/SHA256SUMS.txt \
+            --repo "$SOURCE_REPO" --target "$SHA" --draft --title "Anixart: тест скорости (${SHA:0:7})" \
+            --notes "Неподписанный IPA для проверки смены скорости на iPhone. Не стабильный релиз." >/dev/null 2>&1 || {
+              echo "::error::Не удалось сохранить IPA в приватном черновике."
+              exit 1
+            }
+          gh release view "$TAG" --repo "$SOURCE_REPO" --json isDraft,assets \
+            --jq '.isDraft and ([.assets[] | select(.name | endswith(".ipa"))] | length == 1)' 2>/dev/null | grep -qx true
+          echo "Тестовый IPA сохранён только в приватном черновике." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload IPA to main repository Releases
-        if: ${{ inputs.publish }}
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
         env:
           GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
           VERSION: ${{ steps.package.outputs.version }}
@@ -176,6 +207,7 @@ jobs:
           SHA: ${{ steps.package.outputs.sha }}
         run: |
           set -euo pipefail
+          [[ "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" == true ]]
           TAG="v${VERSION}"
           IPA="dist/Anixart-${VERSION}-unsigned.ipa"
           NOTES="source/docs/RELEASE_${VERSION}.md"
