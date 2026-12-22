@@ -1,0 +1,61 @@
+name: Anixart rate cadence diagnostic
+on:
+  push:
+    branches: [diagnostic/anixart-rate-cadence]
+    paths: ['.github/workflows/anixart-rate-cadence.yml']
+permissions:
+  contents: read
+jobs:
+  rate-probe:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Require private source
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          test "$(gh api repos/w3b-code/anixart --jq .private 2>/dev/null)" = true
+      - name: Checkout exact private diagnostic
+        uses: actions/checkout@v4
+        with:
+          repository: w3b-code/anixart
+          ref: 453fbc932e2f26d90034576035e01dd58c437215
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Prepare synthetic test fixture
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 453fbc932e2f26d90034576035e01dd58c437215
+          command -v ffmpeg >/dev/null || brew install ffmpeg > "$RUNNER_TEMP/ffmpeg-install.log" 2>&1
+          bash tools/generate_rate_fixture.sh "$RUNNER_TEMP/rate-fixture"
+      - name: Compile AVPlayer cadence diagnostic
+        working-directory: source
+        run: |
+          if ! swiftc -parse-as-library Sources/Core/LivePlaybackRate.swift tools/diagnose_live_rate.swift -o "$RUNNER_TEMP/rate-probe" > "$RUNNER_TEMP/rate-compile.log" 2>&1; then
+            grep -E 'diagnose_live_rate.swift:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/rate-compile.log" | sed -E 's@^.*diagnose_live_rate.swift:@diagnostic:@' || true
+            echo "::error::Cadence diagnostic failed to compile"
+            exit 1
+          fi
+      - name: Compare decoded cadence and shared clock
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/rate-fixture"
+          python3 -m http.server 8765 --bind 127.0.0.1 > "$RUNNER_TEMP/rate-server.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for i in $(seq 1 10); do
+            curl -fsS http://127.0.0.1:8765/audio/stream.m3u8 >/dev/null && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8765/audio/stream.m3u8 >/dev/null
+          set +e
+          "$RUNNER_TEMP/rate-probe" http://127.0.0.1:8765/audio/stream.m3u8 http://127.0.0.1:8765/video-only/stream.m3u8 "$RUNNER_TEMP/rate-fixture/av.mp4" > "$RUNNER_TEMP/rate-probe.log" 2>&1
+          result=$?
+          set -e
+          grep -E '^RATE-DIAG (baseline|transition|failed|completed)' "$RUNNER_TEMP/rate-probe.log" || true
+          test "$result" = 0
+          test "$(grep -c '^RATE-DIAG transition' "$RUNNER_TEMP/rate-probe.log")" = 56
