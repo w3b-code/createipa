@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   ios-rate-probe:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - name: Require private source
