@@ -1,4 +1,4 @@
-name: Anixart native playback diagnostic
+name: Anixart ordinary edition preflight
 on:
   push:
     branches: [diagnostic/anixart-rate-cadence]
@@ -6,9 +6,9 @@ on:
 permissions:
   contents: read
 jobs:
-  ios-native-probe:
+  ordinary-iphone:
     runs-on: xcode-27
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - name: Require private source
         env:
@@ -17,36 +17,37 @@ jobs:
           set -euo pipefail
           test -n "$GH_TOKEN"
           test "$(gh api repos/w3b-code/anixart --jq .private 2>/dev/null)" = true
-      - name: Checkout exact private diagnostic
+      - name: Checkout exact private candidate
         uses: actions/checkout@v4
         with:
           repository: w3b-code/anixart
-          ref: 0defea7e1aceff3169813e28f0152260dccb14b1
+          ref: ff43284b02c595d4a16e240fedf15a50b94ddcb0
           token: ${{ secrets.ANIXART_TOKEN }}
           path: source
           persist-credentials: false
-      - name: Validate toolchain and exact commit
+      - name: Validate exact commit and script
         working-directory: source
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 0defea7e1aceff3169813e28f0152260dccb14b1
+          test "$(git rev-parse HEAD)" = ff43284b02c595d4a16e240fedf15a50b94ddcb0
+          bash -n tools/check_ordinary_build.sh
           xcodebuild -version
-          xcrun --sdk iphonesimulator --show-sdk-version
-          bash -n tools/native-player-probe-ios/run.sh
-      - name: Build and test separate native iOS player prototype
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: source/media-mux/go.mod
+          cache: false
+      - name: Test, archive, and verify ordinary edition without upload
         working-directory: source
         run: |
           set -uo pipefail
           set +e
-          bash tools/native-player-probe-ios/run.sh "$RUNNER_TEMP/native-probe" > "$RUNNER_TEMP/native-probe.log" 2>&1
+          bash tools/check_ordinary_build.sh > "$RUNNER_TEMP/ordinary-preflight.log" 2>&1
           result=$?
           set -e
-          grep -E '^NATIVE-PROBE ' "$RUNNER_TEMP/native-probe.log" || true
+          grep -E '^Ordinary archive verified; unsigned IPA bytes: [0-9]+$|^MediaMux: static bridge built for both platforms$|^Test Suite .* passed|^Executed [0-9]+ tests|^ok[[:space:]]+anixart/mediamux' "$RUNNER_TEMP/ordinary-preflight.log" || true
           if test "$result" != 0; then
-            grep -Ei 'error:|failed to download|checksum|undefined symbols|framework not found|BUILD FAILED|unable to boot' "$RUNNER_TEMP/native-probe.log" | sed -E 's@/Users/runner/work/[^ ]*/source/@source/@g' | tail -50 || true
-            echo "::error::iOS native prototype did not complete ($result)"
+            grep -Ei 'error:|failed|unexpected dependency|unsupported|missing|undefined symbols|framework not found|go: ' "$RUNNER_TEMP/ordinary-preflight.log" | sed -E 's@/Users/runner/work/[^ ]*/source/@source/@g' | tail -50 || true
+            echo "::error::Ordinary edition preflight did not complete ($result)"
           fi
           test "$result" = 0
-          test "$(grep -c '^NATIVE-PROBE transition ' "$RUNNER_TEMP/native-probe.log")" = 84
-          test "$(grep -c '^NATIVE-PROBE eof_pass ' "$RUNNER_TEMP/native-probe.log")" = 6
-          grep -qx 'NATIVE-PROBE complete rows=84 expected=84 trial_failures=0' "$RUNNER_TEMP/native-probe.log"
+          grep -Eq '^Ordinary archive verified; unsigned IPA bytes: [0-9]+$' "$RUNNER_TEMP/ordinary-preflight.log"
