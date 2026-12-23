@@ -1,4 +1,4 @@
-name: Anixart alternative playback diagnostic
+name: Anixart native playback diagnostic
 on:
   push:
     branches: [diagnostic/anixart-rate-cadence]
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 jobs:
-  ios-mpv-probe:
+  ios-native-probe:
     runs-on: xcode-27
     timeout-minutes: 40
     steps:
@@ -21,7 +21,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: w3b-code/anixart
-          ref: 53625a163e35fd892a1c4a6df617d4bc329ed37a
+          ref: 0defea7e1aceff3169813e28f0152260dccb14b1
           token: ${{ secrets.ANIXART_TOKEN }}
           path: source
           persist-credentials: false
@@ -29,22 +29,24 @@ jobs:
         working-directory: source
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 53625a163e35fd892a1c4a6df617d4bc329ed37a
+          test "$(git rev-parse HEAD)" = 0defea7e1aceff3169813e28f0152260dccb14b1
           xcodebuild -version
           xcrun --sdk iphonesimulator --show-sdk-version
-          bash -n tools/mpv-probe-ios/run.sh
-      - name: Build and test separate iOS libmpv prototype
+          bash -n tools/native-player-probe-ios/run.sh
+      - name: Build and test separate native iOS player prototype
         working-directory: source
         run: |
           set -uo pipefail
           set +e
-          bash tools/mpv-probe-ios/run.sh "$RUNNER_TEMP/mpv-probe" > "$RUNNER_TEMP/mpv-probe.log" 2>&1
+          bash tools/native-player-probe-ios/run.sh "$RUNNER_TEMP/native-probe" > "$RUNNER_TEMP/native-probe.log" 2>&1
           result=$?
           set -e
-          grep -E '^MPV-PROBE ' "$RUNNER_TEMP/mpv-probe.log" || true
+          grep -E '^NATIVE-PROBE ' "$RUNNER_TEMP/native-probe.log" || true
           if test "$result" != 0; then
-            grep -Ei 'error:|failed to download|checksum|undefined symbols|framework not found|BUILD FAILED|unable to boot' "$RUNNER_TEMP/mpv-probe.log" | sed -E 's@/Users/runner/work/[^ ]*/source/@source/@g' | tail -50 || true
-            echo "::error::iOS mpv prototype did not complete ($result)"
+            grep -Ei 'error:|failed to download|checksum|undefined symbols|framework not found|BUILD FAILED|unable to boot' "$RUNNER_TEMP/native-probe.log" | sed -E 's@/Users/runner/work/[^ ]*/source/@source/@g' | tail -50 || true
+            echo "::error::iOS native prototype did not complete ($result)"
           fi
           test "$result" = 0
-          test "$(grep -c '^MPV-PROBE transition ' "$RUNNER_TEMP/mpv-probe.log")" = 120
+          test "$(grep -c '^NATIVE-PROBE transition ' "$RUNNER_TEMP/native-probe.log")" = 84
+          test "$(grep -c '^NATIVE-PROBE eof_pass ' "$RUNNER_TEMP/native-probe.log")" = 6
+          grep -qx 'NATIVE-PROBE complete rows=84 expected=84 trial_failures=0' "$RUNNER_TEMP/native-probe.log"
