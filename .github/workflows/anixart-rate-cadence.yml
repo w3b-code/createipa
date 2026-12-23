@@ -1,4 +1,4 @@
-name: Anixart ordinary edition preflight
+name: Anixart ordinary edition private release
 on:
   push:
     branches: [diagnostic/anixart-rate-cadence]
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 jobs:
-  ordinary-iphone:
+  ordinary-release:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -17,6 +17,7 @@ jobs:
           set -euo pipefail
           test -n "$GH_TOKEN"
           test "$(gh api repos/w3b-code/anixart --jq .private 2>/dev/null)" = true
+          test "$(gh api repos/w3b-code/anixart/git/ref/heads/main --jq .object.sha 2>/dev/null)" = ff43284b02c595d4a16e240fedf15a50b94ddcb0
       - name: Checkout exact private candidate
         uses: actions/checkout@v4
         with:
@@ -36,18 +37,68 @@ jobs:
         with:
           go-version-file: source/media-mux/go.mod
           cache: false
-      - name: Test, archive, and verify ordinary edition without upload
+      - name: Build exact ordinary iPhone archive
         working-directory: source
         run: |
-          set -uo pipefail
-          set +e
-          bash tools/check_ordinary_build.sh > "$RUNNER_TEMP/ordinary-preflight.log" 2>&1
-          result=$?
-          set -e
-          grep -E '^Ordinary archive verified; unsigned IPA bytes: [0-9]+$|^MediaMux: static bridge built for both platforms$|^Test Suite .* passed|^Executed [0-9]+ tests|^ok[[:space:]]+anixart/mediamux' "$RUNNER_TEMP/ordinary-preflight.log" || true
-          if test "$result" != 0; then
-            grep -Ei 'error:|failed|unexpected dependency|unsupported|missing|undefined symbols|framework not found|go: ' "$RUNNER_TEMP/ordinary-preflight.log" | sed -E 's@/Users/runner/work/[^ ]*/source/@source/@g' | tail -50 || true
-            echo "::error::Ordinary edition preflight did not complete ($result)"
+          set -euo pipefail
+          log="$RUNNER_TEMP/ordinary-release.log"
+          if ! (
+            cd media-mux &&
+            go test -mod=readonly ./... &&
+            go list -mod=readonly -deps ./... > "$RUNNER_TEMP/ordinary-dependencies.txt" &&
+            go list -mod=readonly -m all >> "$RUNNER_TEMP/ordinary-dependencies.txt" &&
+            ! grep -Ei 'anacrolix|torrent|webrtc|vlc' "$RUNNER_TEMP/ordinary-dependencies.txt"
+          ) > "$log" 2>&1; then
+            grep -Ei 'error:|failed|unexpected|go: ' "$log" | tail -20 || true
+            exit 1
           fi
-          test "$result" = 0
-          grep -Eq '^Ordinary archive verified; unsigned IPA bytes: [0-9]+$' "$RUNNER_TEMP/ordinary-preflight.log"
+          echo "Go remux and dependency checks passed"
+          (
+            python3 tools/build_native_deps.py &&
+            python3 tools/generate_project.py &&
+            python3 tools/verify_project.py &&
+            grep -q 'framework MediaMux' AnixartIOS.xcodeproj/project.pbxproj &&
+            swift test &&
+            swiftc -parse-as-library Sources/Core/*.swift tools/check_native_player.swift -o "$RUNNER_TEMP/check-native-player" &&
+            "$RUNNER_TEMP/check-native-player" &&
+            xcodebuild -project AnixartIOS.xcodeproj -scheme AnixartIOS -configuration Release -sdk iphoneos \
+              -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/AnixartIOS.xcarchive" \
+              -derivedDataPath "$RUNNER_TEMP/AnixartDerivedData" \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= archive
+          ) >> "$log" 2>&1 || {
+            grep -Ei 'error:|failed|undefined symbols|framework not found' "$log" | sed -E 's@/Users/runner/work/[^ ]*/source/@source/@g' | tail -40 || true
+            exit 1
+          }
+          grep -E '^MediaMux: static bridge built for both platforms$|^Test Suite .* passed|^Executed [0-9]+ tests' "$log" || true
+      - name: Verify ordinary IPA package (local only)
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/AnixartIOS.xcarchive/Products/Applications/AnixartIOS.app"
+          lipo "$app/AnixartIOS" -verify_arch arm64
+          /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist" | grep -qx iphoneos
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" | grep -qx 0.9.11
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -qx 93
+          if find "$app" \( -iname '*vlc*' -o -iname '*torrent*' \) | grep -q .; then exit 1; fi
+          if otool -L "$app/AnixartIOS" | grep -Ei 'vlc|torrent|MediaMux|/usr/lib/swift/libswift(WebKit|SwiftUICore)\.dylib'; then exit 1; fi
+          mkdir -p "$RUNNER_TEMP/private-output/Payload"
+          ditto "$app" "$RUNNER_TEMP/private-output/Payload/AnixartIOS.app"
+          cd "$RUNNER_TEMP/private-output"
+          zip -qry Anixart-0.9.11-unsigned.ipa Payload
+          unzip -tq Anixart-0.9.11-unsigned.ipa
+          shasum -a 256 Anixart-0.9.11-unsigned.ipa > SHA256SUMS.txt
+          echo "Verified unsigned IPA bytes: $(stat -f %z Anixart-0.9.11-unsigned.ipa)"
+      - name: Publish only to private Anixart release
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo=w3b-code/anixart
+          test "$(gh api "repos/$repo" --jq .private 2>/dev/null)" = true
+          test "$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha 2>/dev/null)" = ff43284b02c595d4a16e240fedf15a50b94ddcb0
+          if gh release view v0.9.11 --repo "$repo" >/dev/null 2>&1; then
+            echo "::error::Release already exists; refusing to overwrite"; exit 1
+          fi
+          gh release create v0.9.11 "$RUNNER_TEMP/private-output/Anixart-0.9.11-unsigned.ipa" "$RUNNER_TEMP/private-output/SHA256SUMS.txt" \
+            --repo "$repo" --target ff43284b02c595d4a16e240fedf15a50b94ddcb0 --title 'Anixart 0.9.11' \
+            --latest --notes-file source/docs/RELEASE_0.9.11.md > "$RUNNER_TEMP/private-release-url.txt"
+          echo "Private Anixart release published."
