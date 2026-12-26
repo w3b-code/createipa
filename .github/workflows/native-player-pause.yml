@@ -1,0 +1,44 @@
+name: Native playback comparison (synthetic only)
+on:
+  push:
+    branches: [diagnostic/native-player-pause]
+    paths: ['.github/workflows/native-player-pause.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    # Do not consume private-repository Actions minutes.
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-15-intel
+    timeout-minutes: 35
+    steps:
+      - name: Require authorized private source and public free runner
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          test "$(gh api repos/w3b-code/anixart --jq .private 2>/dev/null)" = true
+      - name: Checkout exact private diagnostic source
+        uses: actions/checkout@v4
+        with:
+          repository: w3b-code/anixart
+          ref: 1b953ddddfda3e7857a9c0fbf1e8b6e4077246d5
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Test dual-engine rate and rapid-pause comparison
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 1b953ddddfda3e7857a9c0fbf1e8b6e4077246d5
+          xcodebuild -version
+          log="$RUNNER_TEMP/native-probe.log"
+          if ! bash tools/native-player-probe-ios/run.sh "$RUNNER_TEMP/native-probe" > "$log" 2>&1; then
+            grep -E '^NATIVE-PROBE |^PASS: |error:|failed' "$log" | sed -E 's@/Users/runner/work/[^ ]*/source/@source/@g' | tail -90 || true
+            exit 1
+          fi
+          grep -E '^NATIVE-PROBE |^PASS: ' "$log"
+      - name: Confirm no public artifacts or release upload
+        run: echo "Only synthetic scalar diagnostics; no source or IPA uploaded."
