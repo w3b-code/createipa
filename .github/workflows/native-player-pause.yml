@@ -11,7 +11,9 @@ jobs:
     # Do not consume private-repository Actions minutes.
     if: ${{ github.event.repository.private == false }}
     runs-on: macos-15-intel
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
       - name: Require authorized private source and public free runner
         env:
@@ -24,7 +26,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: w3b-code/anixart
-          ref: e6ad38d96bafc984233cb68b4cdd5657a026967a
+          ref: 64f46363e92bcb30acfd968c1651ca73cbb291d8
           token: ${{ secrets.ANIXART_TOKEN }}
           path: source
           persist-credentials: false
@@ -32,8 +34,10 @@ jobs:
         working-directory: source
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = e6ad38d96bafc984233cb68b4cdd5657a026967a
-          xcodebuild -version
+          test "$(git rev-parse HEAD)" = 64f46363e92bcb30acfd968c1651ca73cbb291d8
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | grep -Fx 'Xcode 26.2'
+          test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = '26.2'
           log="$RUNNER_TEMP/native-probe.log"
           # Stream only probe diagnostics and compiler error locations.
           # The raw log remains runner-local and is never uploaded.
