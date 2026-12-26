@@ -35,7 +35,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: w3b-code/anixart
-          ref: 878e31afa75a5ca70948ac66ed3c1c967f319e3d
+          ref: 3773c49c5ffa0ccca20a52d05a52b93fc0c91d57
           token: ${{ secrets.ANIXART_TOKEN }}
           path: source
           persist-credentials: false
@@ -43,7 +43,7 @@ jobs:
         working-directory: source
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 878e31afa75a5ca70948ac66ed3c1c967f319e3d
+          test "$(git rev-parse HEAD)" = 3773c49c5ffa0ccca20a52d05a52b93fc0c91d57
           log="$RUNNER_TEMP/native-probe.log"
           # Stream only probe diagnostics and compiler error locations.
           # The raw log remains runner-local and is never uploaded.
