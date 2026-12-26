@@ -11,7 +11,7 @@ jobs:
     # Do not consume private-repository Actions minutes.
     if: ${{ github.event.repository.private == false }}
     runs-on: macos-15-intel
-    timeout-minutes: 45
+    timeout-minutes: 55
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
@@ -26,7 +26,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: w3b-code/anixart
-          ref: 64f46363e92bcb30acfd968c1651ca73cbb291d8
+          ref: d05e7305966426713004f53d9573f866ff4943ef
           token: ${{ secrets.ANIXART_TOKEN }}
           path: source
           persist-credentials: false
@@ -34,7 +34,7 @@ jobs:
         working-directory: source
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 64f46363e92bcb30acfd968c1651ca73cbb291d8
+          test "$(git rev-parse HEAD)" = d05e7305966426713004f53d9573f866ff4943ef
           test -d "$DEVELOPER_DIR"
           xcodebuild -version | grep -Fx 'Xcode 26.2'
           test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = '26.2'
