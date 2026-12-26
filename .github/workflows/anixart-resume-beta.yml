@@ -1,0 +1,158 @@
+name: Build Anixart beta IPA (private output)
+on:
+  push:
+    branches: [build/anixart-resume-beta]
+    paths: ['.github/workflows/anixart-resume-beta.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: anixart-resume-beta
+  cancel-in-progress: false
+env:
+  SOURCE_REPO: w3b-code/anixart
+  SOURCE_REF: 3d5600742b0b0bff1ce791fe2a20d1ad270c298f
+  RELEASE_TAG: v0.9.12-beta.1
+  DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+jobs:
+  build:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Confirm free runner and private destination
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | grep -Fx 'Xcode 26.2'
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = '26.2'
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+      - name: Checkout exact private candidate
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Verify pinned source
+        working-directory: source
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: source/media-mux/go.mod
+          cache: false
+      - name: Test mux and build native framework
+        working-directory: source
+        run: |
+          set -euo pipefail
+          (cd media-mux && go test -mod=readonly ./... && go list -mod=readonly -deps ./... && go list -mod=readonly -m all) > "$RUNNER_TEMP/mux.log" 2>&1 || { echo "::error::MediaMux tests/dependency check failed"; exit 1; }
+          if grep -Ei 'anacrolix|torrent|webrtc|vlc' "$RUNNER_TEMP/mux.log" >/dev/null; then echo "::error::Unexpected dependency"; exit 1; fi
+          python3 tools/build_native_deps.py > "$RUNNER_TEMP/native.log" 2>&1 || { echo "::error::MediaMux build failed"; exit 1; }
+          echo "PASS: mux tests, dependency guard and native framework"
+      - name: Generate project and verify configuration
+        working-directory: source
+        run: |
+          set -euo pipefail
+          (python3 tools/generate_project.py && python3 tools/verify_project.py && grep -q 'framework MediaMux' AnixartIOS.xcodeproj/project.pbxproj) > "$RUNNER_TEMP/project.log" 2>&1 || { echo "::error::Project verification failed"; exit 1; }
+          echo "PASS: project configuration"
+      - name: Run Core regression suite
+        working-directory: source
+        run: |
+          set -euo pipefail
+          swift test > "$RUNNER_TEMP/core.log" 2>&1 || {
+            grep -E '^Test Case .*failed|Executed [0-9]+ tests, with [0-9]+ failures' "$RUNNER_TEMP/core.log" | tail -n 10 || true
+            echo "::error::Core tests failed"; exit 1;
+          }
+          grep -E '^Test Case .*testPlaybackRatePolicyAvoidsDuplicateResumeAndRespectsIntent.*passed|Executed [0-9]+ tests, with 0 failures' "$RUNNER_TEMP/core.log" | tail -n 8 || true
+          echo "PASS: Core regression suite"
+      - name: Verify ordinary resume transport with synthetic MP4 and local HLS
+        working-directory: source
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/ffmpeg-bin" "$RUNNER_TEMP/ffmpeg-wheel"
+            printf '%s\n' 'imageio-ffmpeg==0.8.2 --hash=sha256:113f7c0b6ea4bbc67005ddb0d8b63ed27a35b01c13c79ea9c459442f627aa4f3' > "$RUNNER_TEMP/ffmpeg-req.txt"
+            python3 -m pip --disable-pip-version-check download --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes --timeout 20 --retries 2 --dest "$RUNNER_TEMP/ffmpeg-wheel" -r "$RUNNER_TEMP/ffmpeg-req.txt" > "$RUNNER_TEMP/ffmpeg.log" 2>&1
+            python3 - <<'PY'
+          import hashlib, os, pathlib, zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          wheels=list((root/"ffmpeg-wheel").glob("*.whl")); assert len(wheels)==1
+          assert hashlib.sha256(wheels[0].read_bytes()).hexdigest()=="113f7c0b6ea4bbc67005ddb0d8b63ed27a35b01c13c79ea9c459442f627aa4f3"
+          with zipfile.ZipFile(wheels[0]) as z:
+              members=[n for n in z.namelist() if n.startswith("imageio_ffmpeg/binaries/ffmpeg") and not n.endswith("/")]
+              assert len(members)==1
+              out=root/"ffmpeg-bin/ffmpeg"; out.write_bytes(z.read(members[0]));out.chmod(0o755)
+          PY
+            export PATH="$RUNNER_TEMP/ffmpeg-bin:$PATH"
+          fi
+          swiftc -parse-as-library Sources/Core/*.swift tools/check_resume_transport.swift -o "$RUNNER_TEMP/check-resume" > "$RUNNER_TEMP/transport-compile.log" 2>&1 || { echo "::error::Transport test compile failed"; exit 1; }
+          python3 tools/check_resume_transport.py "$RUNNER_TEMP/check-resume" > "$RUNNER_TEMP/transport-test.log" 2>&1 || {
+            grep -E '^(PASS: synthetic |FAIL: synthetic resume transport)' "$RUNNER_TEMP/transport-test.log" || true
+            echo "::error::Synthetic resume transport check failed"; exit 1;
+          }
+          grep -E '^PASS:' "$RUNNER_TEMP/transport-test.log"
+      - name: Archive actual iPhone app
+        working-directory: source
+        run: |
+          set -euo pipefail
+          xcodebuild -project AnixartIOS.xcodeproj -scheme AnixartIOS -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/AnixartIOS.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/AnixartDerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            archive > "$RUNNER_TEMP/archive.log" 2>&1 || { echo "::error::Anixart archive failed"; exit 1; }
+          echo "PASS: actual Anixart iPhone archive"
+      - name: Verify unsigned arm64 IPA and version
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/private-beta/Payload"
+          app="$RUNNER_TEMP/private-beta/Payload/AnixartIOS.app"
+          ditto "$RUNNER_TEMP/AnixartIOS.xcarchive/Products/Applications/AnixartIOS.app" "$app"
+          /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist" | grep -qx iphoneos
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" | grep -qx 0.9.12
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -qx 94
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist" | grep -qx com.example.AnixartPersonal
+          lipo "$app/AnixartIOS" -verify_arch arm64
+          if find "$app" \( -iname '*torrent*' -o -iname '*vlc*' \) | grep -q .; then exit 1; fi
+          if otool -L "$app/AnixartIOS" | grep -Ei 'vlc|torrent|MediaMux|/usr/lib/swift/libswift(WebKit|SwiftUICore)\.dylib' >/dev/null; then exit 1; fi
+          cd "$RUNNER_TEMP/private-beta"
+          zip -qry Anixart-0.9.12-beta.1-unsigned.ipa Payload
+          unzip -tq Anixart-0.9.12-beta.1-unsigned.ipa >/dev/null
+          shasum -a 256 Anixart-0.9.12-beta.1-unsigned.ipa > SHA256SUMS.txt
+          echo "PASS: version 0.9.12 build 94, arm64, archive integrity and dependency exclusions"
+      - name: Test actual iOS UI fixture on simulator
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, subprocess
+          with open(os.path.join(os.environ["RUNNER_TEMP"],"simulator.log"),"w") as log:
+              subprocess.run(["python3","tools/check_skip_track_simulator.py"], stdout=log, stderr=subprocess.STDOUT,check=True,timeout=1200)
+          PY
+          grep -E '^PASS:' "$RUNNER_TEMP/simulator.log"
+      - name: Deliver only to private prerelease
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_REF"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+          if gh release view "$RELEASE_TAG" --repo "$SOURCE_REPO" >/dev/null 2>&1; then
+            echo "::error::Private beta tag already exists; refusing overwrite"
+            exit 1
+          fi
+          ipa="$RUNNER_TEMP/private-beta/Anixart-0.9.12-beta.1-unsigned.ipa"
+          gh release create "$RELEASE_TAG" "$ipa" "$RUNNER_TEMP/private-beta/SHA256SUMS.txt" \
+            --repo "$SOURCE_REPO" --target "$SOURCE_REF" --prerelease --latest=false \
+            --title "Anixart 0.9.12 beta 1 (94)" --notes-file source/docs/RELEASE_0.9.12-beta.1.md > "$RUNNER_TEMP/publish.log" 2>&1 || { echo "::error::Private prerelease upload failed"; exit 1; }
+          test "$(gh api "repos/$SOURCE_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha 2>/dev/null)" = "$SOURCE_REF"
+          gh release view "$RELEASE_TAG" --repo "$SOURCE_REPO" --json isPrerelease,isDraft,assets \
+            --jq '.isPrerelease and (.isDraft|not) and ([.assets[] | select(.name == "Anixart-0.9.12-beta.1-unsigned.ipa" and .size > 0)] | length == 1)' 2>/dev/null | grep -qx true
+          echo "PASS: verified private prerelease published; no public IPA or archive"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf source "$RUNNER_TEMP/private-beta" "$RUNNER_TEMP/AnixartIOS.xcarchive" "$RUNNER_TEMP/AnixartDerivedData" "$RUNNER_TEMP/skip-track-check" "$RUNNER_TEMP"/*.log
