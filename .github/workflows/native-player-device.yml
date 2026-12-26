@@ -1,0 +1,80 @@
+name: Build iPhone playback diagnostic (private output)
+on:
+  push:
+    branches: [diagnostic/native-player-pause]
+    paths: ['.github/workflows/native-player-device.yml']
+permissions:
+  contents: read
+jobs:
+  package:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      SOURCE_REF: 390e5f564db8df5f358cca6bf921ed16c454c718
+      NATIVE_PROBE_HOST_ONLY: '1'
+      NATIVE_PROBE_DEVICE_ONLY: '1'
+      RELEASE_TAG: native-player-probe-v1.0-test.1
+    steps:
+      - name: Require authorized private destination
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          test "$(uname -m)" = x86_64
+          xcodebuild -version | grep -Fx 'Xcode 26.2'
+          test "$(gh api repos/w3b-code/anixart --jq .private 2>/dev/null)" = true
+      - name: Checkout exact private diagnostic source
+        uses: actions/checkout@v4
+        with:
+          repository: w3b-code/anixart
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Calibrate and compile actual iPhone diagnostic
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+          log="$RUNNER_TEMP/native-probe.log"
+          set +e
+          bash tools/native-player-probe-ios/run.sh "$RUNNER_TEMP/native-probe" 2>&1 | tee "$log" | while IFS= read -r line; do
+            case "$line" in
+              NATIVE-PROBE*|PASS:*|*'error:'*|*'AssertionError:'*)
+                printf '%s\n' "$line" | sed -E 's@/Users/runner/work/[^ ]*/source/@source/@g'
+                ;;
+            esac
+          done
+          result=${PIPESTATUS[0]}
+          set -e
+          test "$result" = 0
+          test -s "$RUNNER_TEMP/native-probe/NativePlayerProbe-unsigned.ipa"
+      - name: Verify and deliver diagnostic only to private prerelease
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/w3b-code/anixart --jq .private 2>/dev/null)" = true
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_REF"
+          if gh release view "$RELEASE_TAG" --repo w3b-code/anixart >/dev/null 2>&1; then
+            echo "::error::Private diagnostic tag already exists; refusing overwrite"
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/native-probe"
+          mv NativePlayerProbe-unsigned.ipa NativePlayerProbe-1.0-test.1-unsigned.ipa
+          unzip -tq NativePlayerProbe-1.0-test.1-unsigned.ipa >/dev/null
+          shasum -a 256 NativePlayerProbe-1.0-test.1-unsigned.ipa > SHA256SUMS.txt
+          gh release create "$RELEASE_TAG" NativePlayerProbe-1.0-test.1-unsigned.ipa SHA256SUMS.txt \
+            --repo w3b-code/anixart --target "$SOURCE_REF" --prerelease --latest=false \
+            --title "Native Player Probe 1.0 (диагностика, не Anixart)" \
+            --notes-file "$GITHUB_WORKSPACE/source/tools/native-player-probe-ios/DEVICE_TEST_RU.md" >/dev/null 2>&1 || { echo "::error::Private diagnostic upload failed"; exit 1; }
+          test "$(gh api "repos/w3b-code/anixart/git/ref/tags/$RELEASE_TAG" --jq .object.sha 2>/dev/null)" = "$SOURCE_REF"
+          gh release view "$RELEASE_TAG" --repo w3b-code/anixart --json isPrerelease,isDraft,assets \
+            --jq '.isPrerelease and (.isDraft|not) and ([.assets[] | select(.name == "NativePlayerProbe-1.0-test.1-unsigned.ipa" and .size > 0)] | length == 1)' 2>/dev/null | grep -qx true
+          echo "PASS: private diagnostic prerelease only, no physical iPhone playback claim"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf source "$RUNNER_TEMP/native-probe" "$RUNNER_TEMP/native-probe.log"
