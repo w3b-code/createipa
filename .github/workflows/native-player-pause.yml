@@ -10,12 +10,20 @@ jobs:
   compare:
     # Do not consume private-repository Actions minutes.
     if: ${{ github.event.repository.private == false }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 55
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       NATIVE_PROBE_HOST_ONLY: '1'
     steps:
+      - name: Verify native macOS toolchain before private checkout
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | grep -Fx 'Xcode 26.2'
+          test "$(xcrun --sdk macosx --show-sdk-version)" = '26.2'
+          echo "NATIVE-PROBE host_runner_ready arch=x86_64 sdk=26.2"
       - name: Require authorized private source and public free runner
         env:
           GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
@@ -36,10 +44,6 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = 323fe4d5f4d555ec99d7971a10412b9b259910de
-          test "$(uname -m)" = arm64
-          test -d "$DEVELOPER_DIR"
-          xcodebuild -version | grep -Fx 'Xcode 26.2'
-          test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = '26.2'
           log="$RUNNER_TEMP/native-probe.log"
           # Stream only probe diagnostics and compiler error locations.
           # The raw log remains runner-local and is never uploaded.
