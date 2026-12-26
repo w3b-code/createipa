@@ -17,7 +17,7 @@ env:
 jobs:
   build:
     if: ${{ github.event.repository.private == false }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - name: Confirm free runner and private destination
@@ -25,7 +25,7 @@ jobs:
           GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = x86_64
           test -d "$DEVELOPER_DIR"
           xcodebuild -version | grep -Fx 'Xcode 26.2'
           test "$(xcrun --sdk iphoneos --show-sdk-version)" = '26.2'
@@ -77,13 +77,13 @@ jobs:
           set -euo pipefail
           if ! command -v ffmpeg >/dev/null; then
             mkdir -p "$RUNNER_TEMP/ffmpeg-bin" "$RUNNER_TEMP/ffmpeg-wheel"
-            printf '%s\n' 'imageio-ffmpeg==0.8.2 --hash=sha256:113f7c0b6ea4bbc67005ddb0d8b63ed27a35b01c13c79ea9c459442f627aa4f3' > "$RUNNER_TEMP/ffmpeg-req.txt"
+            printf '%s\n' 'imageio-ffmpeg==0.8.2 --hash=sha256:f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5' > "$RUNNER_TEMP/ffmpeg-req.txt"
             python3 -m pip --disable-pip-version-check download --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes --timeout 20 --retries 2 --dest "$RUNNER_TEMP/ffmpeg-wheel" -r "$RUNNER_TEMP/ffmpeg-req.txt" > "$RUNNER_TEMP/ffmpeg.log" 2>&1
             python3 - <<'PY'
           import hashlib, os, pathlib, zipfile
           root=pathlib.Path(os.environ["RUNNER_TEMP"])
           wheels=list((root/"ffmpeg-wheel").glob("*.whl")); assert len(wheels)==1
-          assert hashlib.sha256(wheels[0].read_bytes()).hexdigest()=="113f7c0b6ea4bbc67005ddb0d8b63ed27a35b01c13c79ea9c459442f627aa4f3"
+          assert hashlib.sha256(wheels[0].read_bytes()).hexdigest()=="f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5"
           with zipfile.ZipFile(wheels[0]) as z:
               members=[n for n in z.namelist() if n.startswith("imageio_ffmpeg/binaries/ffmpeg") and not n.endswith("/")]
               assert len(members)==1
