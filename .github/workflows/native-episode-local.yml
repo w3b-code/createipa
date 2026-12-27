@@ -8,10 +8,10 @@ permissions:
   contents: read
 concurrency:
   group: native-episode-local-gates
-  cancel-in-progress: false
+  cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 27a15df829c200c636adaa73b87355f99d07b8c9
+  SOURCE_REF: 263ff2b34be84b80f04b17e3e0617e6512d14558
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   verify:
@@ -83,7 +83,7 @@ jobs:
           vf=",".join(f"drawbox=x={i%4*32}:y={i//4*32}:w=32:h=32:color=white:t=fill:enable='bitand(n,{1<<i})'" for i in range(16))
           for rate in (44100,48000):
               path=os.environ["RUNNER_TEMP"]+f"/native-test-{rate}.mp4"
-              subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","color=c=black:s=128x128:r=24","-f","lavfi","-i",f"sine=frequency=440:sample_rate={rate}","-vf",vf,"-t","25","-c:v","libx264","-preset","ultrafast","-profile:v","baseline","-pix_fmt","yuv420p","-c:a","aac","-ac","2","-movflags","+faststart",path],check=True)
+              subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","color=c=black:s=128x128:r=24","-f","lavfi","-i",f"sine=frequency=440:sample_rate={rate}","-vf",vf,"-t","25","-c:v","libx264","-preset","ultrafast","-profile:v","baseline","-pix_fmt","yuv420p","-colorspace","bt709","-color_primaries","bt709","-color_trc","bt709","-color_range","tv","-c:a","aac","-ac","2","-movflags","+faststart",path],check=True)
           PY
           echo "PASS: synthetic fixture ready"
       - name: Compile actual iPhone app and simulator app
@@ -96,7 +96,7 @@ jobs:
           import os,re,pathlib
           p=pathlib.Path(os.environ["NATIVE_GATE_LOG"])
           for line in p.read_text(errors="replace").splitlines():
-              m=re.search(r"(NativeSampleEpisode.swift|PlaybackEngine.swift|PlayerScreen.swift|EpisodeDownloads.swift|AnixartApp.swift|ReleaseDetailView.swift):(\d+):\d+: error: (.+)",line)
+              m=re.search(r"(NativeSampleEpisode.swift|NativeMetalPresenter.swift|PlaybackEngine.swift|PlayerScreen.swift|EpisodeDownloads.swift|AnixartApp.swift|ReleaseDetailView.swift):(\d+):\d+: error: (.+)",line)
               if m:
                   print(m.group(1)+":"+m.group(2)+": "+re.sub(r"https?://\S+","[URL]",m.group(3))[:180])
           PY
