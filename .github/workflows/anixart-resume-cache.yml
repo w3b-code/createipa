@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 05d3c4d95c3697f69a20002de2ad8389b5408214
+  SOURCE_REF: dfc650e12463847687096cb891d61da601aa9592
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   build:
@@ -41,31 +41,12 @@ jobs:
       - name: Verify pinned source
         working-directory: source
         run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: source/media-mux/go.mod
-          cache: false
-      - name: Test mux and build native framework
-        working-directory: source
-        run: |
-          set -euo pipefail
-          (cd media-mux && go test -mod=readonly ./... && go list -mod=readonly -deps ./... && go list -mod=readonly -m all) > "$RUNNER_TEMP/mux.log" 2>&1 || { echo "::error::MediaMux tests/dependency check failed"; exit 1; }
-          if grep -Ei 'anacrolix|torrent|webrtc|vlc' "$RUNNER_TEMP/mux.log" >/dev/null; then echo "::error::Unexpected dependency"; exit 1; fi
-          python3 tools/build_native_deps.py > "$RUNNER_TEMP/native.log" 2>&1 || { echo "::error::MediaMux build failed"; exit 1; }
-          echo "PASS: mux tests, dependency guard and native framework"
-      - name: Generate project and verify configuration
-        working-directory: source
-        run: |
-          set -euo pipefail
-          (python3 tools/generate_project.py && python3 tools/verify_project.py && grep -q 'framework MediaMux' AnixartIOS.xcodeproj/project.pbxproj) > "$RUNNER_TEMP/project.log" 2>&1 || { echo "::error::Project verification failed"; exit 1; }
-          echo "PASS: project configuration"
       - name: Run Core regression suite
         working-directory: source
         run: |
           set -euo pipefail
           swift test > "$RUNNER_TEMP/core.log" 2>&1 || {
-            grep -E '\.swift:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/core.log" | sed -E 's#^.*(/Sources/|/Tests/|/tools/)#\1#' | cut -c1-240 | head -n 25 || true
+            grep -E '\.swift:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/core.log" | sed -E 's#^.*(/Sources/|/Tests/|/tools/)#\1#' | cut -c1-350 | head -n 25 || true
             grep -E '^Test Case .*failed|Executed [0-9]+ tests, with [0-9]+ failures' "$RUNNER_TEMP/core.log" | tail -n 10 || true
             echo "::error::Core tests failed"; exit 1;
           }
@@ -97,10 +78,29 @@ jobs:
             echo "::error::Cache transport compile failed"; exit 1;
           }
           python3 tools/check_resume_cache.py "$RUNNER_TEMP/check-resume-cache" > "$RUNNER_TEMP/cache-test.log" 2>&1 || {
-            grep -E '^(PASS: |FAIL: resume cache|AssertionError:)' "$RUNNER_TEMP/cache-test.log" | head -n 10 || true
+            grep -E '^(PASS: |BASELINE: |FAIL: resume cache|AssertionError:)' "$RUNNER_TEMP/cache-test.log" | head -n 10 || true
             echo "::error::Actual cache playback check failed"; exit 1;
           }
-          grep -E '^PASS:' "$RUNNER_TEMP/cache-test.log"
+          grep -E '^(PASS: |BASELINE:)' "$RUNNER_TEMP/cache-test.log"
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: source/media-mux/go.mod
+          cache: false
+      - name: Test mux and build native framework
+        working-directory: source
+        run: |
+          set -euo pipefail
+          (cd media-mux && go test -mod=readonly ./... && go list -mod=readonly -deps ./... && go list -mod=readonly -m all) > "$RUNNER_TEMP/mux.log" 2>&1 || { echo "::error::MediaMux tests/dependency check failed"; exit 1; }
+          if grep -Ei 'anacrolix|torrent|webrtc|vlc' "$RUNNER_TEMP/mux.log" >/dev/null; then echo "::error::Unexpected dependency"; exit 1; fi
+          python3 tools/build_native_deps.py > "$RUNNER_TEMP/native.log" 2>&1 || { echo "::error::MediaMux build failed"; exit 1; }
+          echo "PASS: mux tests, dependency guard and native framework"
+      - name: Generate project and verify configuration
+        working-directory: source
+        run: |
+          set -euo pipefail
+          (python3 tools/generate_project.py && python3 tools/verify_project.py && grep -q 'framework MediaMux' AnixartIOS.xcodeproj/project.pbxproj) > "$RUNNER_TEMP/project.log" 2>&1 || { echo "::error::Project verification failed"; exit 1; }
+          echo "PASS: project configuration"
       - name: Archive actual iPhone app
         working-directory: source
         run: |
