@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: faa264800ebf9e69e12da2b505487edba3324bef
+  SOURCE_REF: 594c01cfd1ed1a2ee99e2614f4c3023191e37765
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   verify:
@@ -79,10 +79,10 @@ jobs:
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/stable-clock-probe" > "$RUNNER_TEMP/stable-clock-manual.log" 2>&1 || {
-            grep -E '^(PASS:|FAIL:|LIMIT:)' "$RUNNER_TEMP/stable-clock-manual.log" | tail -n 20 || true
+            grep -E '^(PASS:|FAIL:|LIMIT:|METRIC:)' "$RUNNER_TEMP/stable-clock-manual.log" | tail -n 20 || true
             echo "::error::Actual mixer/video frame gate failed"; exit 1;
           }
-          grep -E '^(PASS:|LIMIT:)' "$RUNNER_TEMP/stable-clock-manual.log"
+          grep -E '^(PASS:|LIMIT:|METRIC:)' "$RUNNER_TEMP/stable-clock-manual.log"
       - name: Actual host audio output and post-mixer PTS capture
         working-directory: source/tools/stable-clock
         run: |
@@ -131,15 +131,16 @@ jobs:
           subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","color=c=black:s=64x64:r=24","-f","lavfi","-i",f"sine=frequency=440:sample_rate={rate}","-vf",vf,"-af","volume=4","-t","205","-c:v","libx264","-preset","ultrafast","-profile:v","baseline","-pix_fmt","yuv420p","-c:a","aac","-ac","2","-movflags","+faststart",path],check=True)
           print("PASS: generated episode-length fixture at matching hardware rate",rate)
           PY
+          ffmpeg -hide_banner -i "$RUNNER_TEMP/stable-clock-fixture.mp4" -t 10 -vn -af volumedetect -f null - 2>&1 | grep -E "mean_volume:|max_volume:" | sed -E "s/^.*(mean_volume:|max_volume:)/SOURCE PCM \1/"
       - name: Two actual live local decoder and displayed video trials
         run: |
           set -euo pipefail
           for i in 1 2; do
             "$RUNNER_TEMP/stable-clock-local" "$RUNNER_TEMP/stable-clock-fixture.mp4" > "$RUNNER_TEMP/stable-clock-local-$i.log" 2>&1 || {
-              grep -E '^(PASS:|FAIL:|LIMIT:)' "$RUNNER_TEMP/stable-clock-local-$i.log" | tail -n 25 || true
+              grep -E '^(PASS:|FAIL:|LIMIT:|METRIC:)' "$RUNNER_TEMP/stable-clock-local-$i.log" | tail -n 25 || true
               echo "::error::Actual local backend gate failed (trial $i)"; exit 1;
             }
-            grep -E '^(PASS:|LIMIT:)' "$RUNNER_TEMP/stable-clock-local-$i.log"
+            grep -E '^(PASS:|LIMIT:|METRIC:)' "$RUNNER_TEMP/stable-clock-local-$i.log"
           done
       - name: Remove private runner files
         if: always()
