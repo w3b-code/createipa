@@ -113,7 +113,9 @@ jobs:
           if phones:
               target=(next((x for x in phones if x["state"]=="Booted"),None) or next((x for x in phones if x["name"]=="iPhone 17"),phones[0]))
               with open(os.environ["GITHUB_ENV"],"a") as out: out.write("NATIVE_SIM_ID="+target["udid"]+"\n")
-              if target["state"]!="Booted": subprocess.run(["xcrun","simctl","boot",target["udid"]],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              if target["state"]!="Booted":
+                  try: subprocess.run(["xcrun","simctl","boot",target["udid"]],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
+                  except subprocess.TimeoutExpired: print("Simulator preboot command timed out; final boot gate still required")
               print("Simulator preboot requested")
           PY
           xcodebuild -project AnixartIOS.xcodeproj -scheme AnixartIOS -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/native-gate-sim" CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- build > "$RUNNER_TEMP/native-gate-sim.log" 2>&1 || { errors "$RUNNER_TEMP/native-gate-sim.log"; echo "::error::Simulator compile failed"; exit 1; }
@@ -127,7 +129,7 @@ jobs:
           import json,os,pathlib,subprocess,shutil,time
           root=pathlib.Path(os.environ["RUNNER_TEMP"]); bundle="com.example.AnixartPersonal"
           def run(*args):
-              return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT).strip()
+              return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT,timeout=90).strip()
           try:
               sdk=run("xcrun","--sdk","iphonesimulator","--show-sdk-version").replace(".","-")
               devices=json.loads(run("xcrun","simctl","list","devices","available","-j"))["devices"]
@@ -159,7 +161,9 @@ jobs:
           except (subprocess.CalledProcessError,subprocess.TimeoutExpired,AssertionError,FileNotFoundError):
               print("FAIL: app gate setup or verification"); raise SystemExit(1)
           finally:
-              if "i" in locals(): subprocess.run(["xcrun","simctl","terminate",i,bundle],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              if "i" in locals():
+                  try: subprocess.run(["xcrun","simctl","terminate",i,bundle],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+                  except subprocess.TimeoutExpired: pass
           PY
       - name: Remove private runner files
         if: always()
