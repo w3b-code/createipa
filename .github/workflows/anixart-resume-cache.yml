@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 990e67c65195bdf1514d77ff19a52ec63a895f2f
+  SOURCE_REF: 9451e419058998a7946a0b4ce236a452567b17f7
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   host:
@@ -45,9 +45,9 @@ jobs:
         working-directory: source
         run: |
           set -euo pipefail
-          swift test > "$RUNNER_TEMP/core.log" 2>&1 || {
+          python3 -c 'import os,subprocess,sys,signal; f=open(os.environ["RUNNER_TEMP"]+"/core.log","w"); p=subprocess.Popen(["swift","test"],stdout=f,stderr=subprocess.STDOUT,start_new_session=True); exec("try: sys.exit(p.wait(timeout=600))\nexcept subprocess.TimeoutExpired:\n os.killpg(p.pid,signal.SIGKILL); print(\"CORE_TIMEOUT: 600s\"); sys.exit(124)")' || {
             grep -E '\.swift:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/core.log" | sed -E 's#^.*(/Sources/|/Tests/|/tools/)#\1#' | cut -c1-350 | head -n 25 || true
-            grep -E '^Test Case .*failed|Executed [0-9]+ tests, with [0-9]+ failures' "$RUNNER_TEMP/core.log" | tail -n 10 || true
+            grep -E '^Test Case |^Test Suite |Executed [0-9]+ tests, with [0-9]+ failures' "$RUNNER_TEMP/core.log" | tail -n 15 || true
             echo "::error::Core tests failed"; exit 1;
           }
           grep -E '^Test Case .*testPlaybackRatePolicyAvoidsDuplicateResumeAndRespectsIntent.*passed|Executed [0-9]+ tests, with 0 failures' "$RUNNER_TEMP/core.log" | tail -n 8 || true
@@ -165,10 +165,10 @@ jobs:
             echo "$RUNNER_TEMP/ffmpeg-bin" >> "$GITHUB_PATH"
           fi
           python3 tools/check_resume_cache.py --simulator > "$RUNNER_TEMP/cache-simulator.log" 2>&1 || {
-            grep -E '^(PASS: |ORIGIN: |FAIL: |AssertionError:)' "$RUNNER_TEMP/cache-simulator.log" | head -n 25 || true
+            grep -E '^(PASS: |ORIGIN: |SIM: |FAIL: |AssertionError:)' "$RUNNER_TEMP/cache-simulator.log" | head -n 25 || true
             echo "::error::Actual iOS cache fixture failed"; exit 1;
           }
-          grep -E '^PASS:' "$RUNNER_TEMP/cache-simulator.log"
+          grep -E '^(PASS:|ORIGIN:|SIM:)' "$RUNNER_TEMP/cache-simulator.log"
       - name: Verify arm64 archive and remove private runner files
         run: |
           set -euo pipefail
