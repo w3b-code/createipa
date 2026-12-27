@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 9daacc3de928fb9c02d1fede7b5e33345cbb4f80
+  SOURCE_REF: e62abe6933228226811d58eb20d61ecae17b4b85
   DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
 jobs:
   verify:
@@ -74,7 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C fixture rev-parse HEAD)" = ef186e9b85fb0676c645f9d27b75b7263c3dde1e
-          python3 -m http.server 18743 --bind 127.0.0.1 --directory fixture/NativeHLSFixture > "$RUNNER_TEMP/native-hls-http.log" 2>&1 &
+          python3 source/tools/stable-clock/native_hls_origin.py fixture/NativeHLSFixture 18743 > "$RUNNER_TEMP/native-hls-http.log" 2>&1 &
           server=$!
           trap 'kill "$server" 2>/dev/null || true' EXIT
           for i in {1..20}; do curl -fsS http://127.0.0.1:18743/48000/index.m3u8 >/dev/null 2>&1 && break; sleep 0.1; done
