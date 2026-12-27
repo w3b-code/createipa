@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: d6a9242822e78b096153741e0d510120f5f79ffc
+  SOURCE_REF: f430468dfab0a59eb73acf1658db92b5121c8602
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   verify:
@@ -106,13 +106,27 @@ jobs:
             echo "::error::Actual Metal drawable gate failed"; exit 1;
           }
           grep -E '^(PASS:|METRIC:|LIMIT:)' "$RUNNER_TEMP/stable-clock-metal.log"
+      - name: Strict bounded SPS and container color metadata invariants
+        if: always()
+        working-directory: source
+        run: |
+          set -euo pipefail
+          swiftc -parse-as-library Sources/Core/AVCColorMetadata.swift tools/stable-clock/CheckAVCColorMetadata.swift -o "$RUNNER_TEMP/stable-clock-avc" > "$RUNNER_TEMP/stable-clock-avc-compile.log" 2>&1 || {
+            grep -E '(AVCColorMetadata.swift|CheckAVCColorMetadata.swift):[[:digit:]]+:[[:digit:]]+: error:' "$RUNNER_TEMP/stable-clock-avc-compile.log" | cut -c1-220 || true
+            echo "::error::SPS parser compile failed"; exit 1;
+          }
+          "$RUNNER_TEMP/stable-clock-avc" > "$RUNNER_TEMP/stable-clock-avc.log" 2>&1 || {
+            grep -E '^(PASS:|FAIL:)' "$RUNNER_TEMP/stable-clock-avc.log" || true
+            exit 1
+          }
+          grep -E '^PASS:' "$RUNNER_TEMP/stable-clock-avc.log"
       - name: Compile actual bounded local player backend
         if: always()
         working-directory: source
         run: |
           set -euo pipefail
-          swiftc -parse-as-library -I tools/stable-clock Sources/App/NativeSampleEpisode.swift Sources/App/NativeMetalPresenter.swift tools/stable-clock/CheckBoundedLocalPlayer.swift "$RUNNER_TEMP/stable-clock.o" -o "$RUNNER_TEMP/stable-clock-local" > "$RUNNER_TEMP/stable-clock-local-compile.log" 2>&1 || {
-            grep -E '(NativeSampleEpisode.swift|NativeMetalPresenter.swift|CheckBoundedLocalPlayer.swift):[[:digit:]]+:[[:digit:]]+: error:' "$RUNNER_TEMP/stable-clock-local-compile.log" | cut -c1-220 || true
+          swiftc -parse-as-library -I tools/stable-clock Sources/Core/AVCColorMetadata.swift Sources/App/NativeSampleEpisode.swift Sources/App/NativeMetalPresenter.swift tools/stable-clock/CheckBoundedLocalPlayer.swift "$RUNNER_TEMP/stable-clock.o" -o "$RUNNER_TEMP/stable-clock-local" > "$RUNNER_TEMP/stable-clock-local-compile.log" 2>&1 || {
+            grep -E '(AVCColorMetadata.swift|NativeSampleEpisode.swift|NativeMetalPresenter.swift|CheckBoundedLocalPlayer.swift):[[:digit:]]+:[[:digit:]]+: error:' "$RUNNER_TEMP/stable-clock-local-compile.log" | cut -c1-220 || true
             echo "::error::Actual local backend compilation failed"; exit 1;
           }
       - name: Generate long synthetic H264 AAC local fixture
