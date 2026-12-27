@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 75ca28b671baf7cc0cfcc33795ceb420680ae674
+  SOURCE_REF: 69d23952048c08427481368f9d828347147c3ef8
   DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
 jobs:
   verify:
@@ -79,7 +79,19 @@ jobs:
           trap 'kill "$server" 2>/dev/null || true' EXIT
           for i in {1..20}; do curl -fsS http://127.0.0.1:18743/48000/index.m3u8 >/dev/null 2>&1 && break; sleep 0.1; done
           status=0
-          "$RUNNER_TEMP/native-hls-test" "http://127.0.0.1:18743" "$PWD/fixture/NativeHLSFixture" > "$RUNNER_TEMP/native-hls-metal.log" 2>&1 || status=$?
+          python3 - <<'PY' || status=$?
+          import os,subprocess,signal,sys,pathlib
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          with (root/"native-hls-metal.log").open("w") as log:
+              p=subprocess.Popen([str(root/"native-hls-test"),"http://127.0.0.1:18743",str(pathlib.Path.cwd()/"fixture/NativeHLSFixture")],stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+              try:
+                  code=p.wait(timeout=60)
+                  sys.exit(code if code>=0 else 128-code)
+              except subprocess.TimeoutExpired:
+                  os.killpg(p.pid,signal.SIGKILL)
+                  print("METRIC: actual HLS event-loop process timeout 60s")
+                  sys.exit(124)
+          PY
           grep -E '^(PASS:|FAIL:|METRIC:)' "$RUNNER_TEMP/native-hls-metal.log" || true
           if test "$status" = 139 || test "$status" = 134; then
             echo "METRIC: strict host process signal status=$status"
