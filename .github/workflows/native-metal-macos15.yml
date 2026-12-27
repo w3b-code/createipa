@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 176cc75ddc6818d221e65ec3f0a91e1e2227a8f6
+  SOURCE_REF: c428da19a82169c48e0a3fe544b32d281ea0c52b
   DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
 jobs:
   verify:
@@ -152,7 +152,9 @@ jobs:
             export PATH="$RUNNER_TEMP/stable-clock-ffmpeg-bin:$PATH"
             echo "$RUNNER_TEMP/stable-clock-ffmpeg-bin" >> "$GITHUB_PATH"
           fi
-          export AUDIO_RATE="$(sed -nE 's/.*sample_rate=(44100|48000)$/\1/p' "$RUNNER_TEMP/stable-clock-live.log" | head -n 1)"
+          swiftc -parse-as-library source/tools/stable-clock/CheckAudioRoute.swift -o "$RUNNER_TEMP/stable-clock-route" > "$RUNNER_TEMP/stable-clock-route.log" 2>&1 || { echo "::error::Actual output route fixture probe compile failed"; exit 1; }
+          AUDIO_RATE="$("$RUNNER_TEMP/stable-clock-route")"
+          export AUDIO_RATE
           test "$AUDIO_RATE" = 44100 || test "$AUDIO_RATE" = 48000
           python3 - <<'PY'
           import os,subprocess
