@@ -1,0 +1,334 @@
+name: Build Anixart player and resume beta (private output)
+on:
+  push:
+    branches: [build/anixart-native-resume-beta]
+    paths: ['.github/workflows/anixart-native-resume-beta.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: anixart-native-resume-beta
+  cancel-in-progress: false
+env:
+  SOURCE_REPO: w3b-code/anixart
+  SOURCE_REF: 631e12a5502bd02be372da244ffc93c09690028e
+  RELEASE_TAG: v0.9.12-beta.2
+  DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+jobs:
+  build:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - name: Confirm free runner and private destination
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | grep -Fx 'Xcode 26.2'
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = '26.2'
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+      - name: Checkout exact private candidate
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Verify pinned source
+        working-directory: source
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+      - name: Verify bare project reproducibility
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python3 tools/generate_project.py > "$RUNNER_TEMP/bare-project.log" 2>&1
+          git diff --exit-code -- AnixartIOS.xcodeproj/project.pbxproj Info.plist PrivacyInfo.xcprivacy >/dev/null || { echo "::error::Tracked generated project differs"; exit 1; }
+          echo "PASS: reproducible bare project"
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: source/media-mux/go.mod
+          cache: false
+      - name: Test mux and build native framework
+        working-directory: source
+        run: |
+          set -euo pipefail
+          (cd media-mux && go test -mod=readonly ./... && go list -mod=readonly -deps ./... && go list -mod=readonly -m all) > "$RUNNER_TEMP/mux.log" 2>&1 || { echo "::error::MediaMux tests/dependency check failed"; exit 1; }
+          if grep -Ei 'anacrolix|torrent|webrtc|vlc' "$RUNNER_TEMP/mux.log" >/dev/null; then echo "::error::Unexpected dependency"; exit 1; fi
+          python3 tools/build_native_deps.py > "$RUNNER_TEMP/native.log" 2>&1 || { echo "::error::MediaMux build failed"; exit 1; }
+          echo "PASS: mux tests, dependency guard and native framework"
+      - name: Generate project and verify configuration
+        working-directory: source
+        run: |
+          set -euo pipefail
+          (python3 tools/generate_project.py && python3 tools/verify_project.py && grep -q 'framework MediaMux' AnixartIOS.xcodeproj/project.pbxproj) > "$RUNNER_TEMP/project.log" 2>&1 || { echo "::error::Project verification failed"; exit 1; }
+          echo "PASS: project configuration"
+      - name: Run Core regression suite
+        working-directory: source
+        run: |
+          set -euo pipefail
+          swift test > "$RUNNER_TEMP/core.log" 2>&1 || {
+            grep -E '^Test Case .*failed|Executed [0-9]+ tests, with [0-9]+ failures' "$RUNNER_TEMP/core.log" | tail -n 10 || true
+            echo "::error::Core tests failed"; exit 1;
+          }
+          grep -E '^Test Case .*testPlaybackRatePolicyAvoidsDuplicateResumeAndRespectsIntent.*passed|Executed [0-9]+ tests, with 0 failures' "$RUNNER_TEMP/core.log" | tail -n 8 || true
+          echo "PASS: Core regression suite"
+      - name: Verify ordinary resume transport with synthetic MP4 and local HLS
+        working-directory: source
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/ffmpeg-bin" "$RUNNER_TEMP/ffmpeg-wheel"
+            printf '%s\n' 'imageio-ffmpeg==0.8.2 --hash=sha256:f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5' > "$RUNNER_TEMP/ffmpeg-req.txt"
+            python3 -m pip --disable-pip-version-check download --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes --timeout 20 --retries 2 --dest "$RUNNER_TEMP/ffmpeg-wheel" -r "$RUNNER_TEMP/ffmpeg-req.txt" > "$RUNNER_TEMP/ffmpeg.log" 2>&1
+            python3 - <<'PY'
+          import hashlib, os, pathlib, zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          wheels=list((root/"ffmpeg-wheel").glob("*.whl")); assert len(wheels)==1
+          assert hashlib.sha256(wheels[0].read_bytes()).hexdigest()=="f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5"
+          with zipfile.ZipFile(wheels[0]) as z:
+              members=[n for n in z.namelist() if n.startswith("imageio_ffmpeg/binaries/ffmpeg") and not n.endswith("/")]
+              assert len(members)==1
+              out=root/"ffmpeg-bin/ffmpeg"; out.write_bytes(z.read(members[0]));out.chmod(0o755)
+          PY
+            export PATH="$RUNNER_TEMP/ffmpeg-bin:$PATH"
+            echo "$RUNNER_TEMP/ffmpeg-bin" >> "$GITHUB_PATH"
+          fi
+          swiftc -parse-as-library Sources/Core/*.swift tools/check_resume_transport.swift -o "$RUNNER_TEMP/check-resume" > "$RUNNER_TEMP/transport-compile.log" 2>&1 || { echo "::error::Transport test compile failed"; exit 1; }
+          python3 tools/check_resume_transport.py "$RUNNER_TEMP/check-resume" > "$RUNNER_TEMP/transport-test.log" 2>&1 || {
+            grep -E '^(PASS: synthetic |FAIL: synthetic resume transport)' "$RUNNER_TEMP/transport-test.log" || true
+            echo "::error::Synthetic resume transport check failed"; exit 1;
+          }
+          grep -E '^PASS:' "$RUNNER_TEMP/transport-test.log"
+      - name: Verify actual cached AVPlayer HLS playback
+        working-directory: source
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/ffmpeg-bin" "$RUNNER_TEMP/ffmpeg-wheel"
+            printf '%s\n' 'imageio-ffmpeg==0.8.2 --hash=sha256:f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5' > "$RUNNER_TEMP/ffmpeg-req.txt"
+            python3 -m pip --disable-pip-version-check download --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes --timeout 20 --retries 2 --dest "$RUNNER_TEMP/ffmpeg-wheel" -r "$RUNNER_TEMP/ffmpeg-req.txt" > "$RUNNER_TEMP/ffmpeg.log" 2>&1
+            python3 - <<'PY'
+          import hashlib, os, pathlib, zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          wheels=list((root/"ffmpeg-wheel").glob("*.whl")); assert len(wheels)==1
+          assert hashlib.sha256(wheels[0].read_bytes()).hexdigest()=="f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5"
+          with zipfile.ZipFile(wheels[0]) as z:
+              members=[n for n in z.namelist() if n.startswith("imageio_ffmpeg/binaries/ffmpeg") and not n.endswith("/")]
+              assert len(members)==1
+              out=root/"ffmpeg-bin/ffmpeg"; out.write_bytes(z.read(members[0]));out.chmod(0o755)
+          PY
+            export PATH="$RUNNER_TEMP/ffmpeg-bin:$PATH"
+            echo "$RUNNER_TEMP/ffmpeg-bin" >> "$GITHUB_PATH"
+          fi
+          swiftc -parse-as-library Sources/Core/*.swift tools/check_resume_cache.swift -o "$RUNNER_TEMP/check-resume-cache" > "$RUNNER_TEMP/cache-compile.log" 2>&1 || {
+            grep -E '\.swift:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/cache-compile.log" | sed -E 's#^.*(/Sources/|/Tests/|/tools/)#\1#' | cut -c1-350 | head -n 20 || true
+            echo "::error::Cache transport compile failed"; exit 1;
+          }
+          python3 tools/check_resume_cache.py "$RUNNER_TEMP/check-resume-cache" > "$RUNNER_TEMP/cache-test.log" 2>&1 || {
+            grep -E '^(PASS: |BASELINE: |ORIGIN: |FAIL: resume cache|AssertionError:)' "$RUNNER_TEMP/cache-test.log" | head -n 10 || true
+            echo "::error::Actual cache playback check failed"; exit 1;
+          }
+          grep -E '^(PASS: |BASELINE: |ORIGIN:)' "$RUNNER_TEMP/cache-test.log"
+      - name: Generate synthetic media
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/native-gate-ffmpeg-bin" "$RUNNER_TEMP/native-gate-wheel"
+            printf '%s\n' 'imageio-ffmpeg==0.8.2 --hash=sha256:f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5' > "$RUNNER_TEMP/native-gate-req.txt"
+            python3 -m pip --disable-pip-version-check download --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes --timeout 20 --retries 2 --dest "$RUNNER_TEMP/native-gate-wheel" -r "$RUNNER_TEMP/native-gate-req.txt" > "$RUNNER_TEMP/native-gate-ffmpeg.log" 2>&1
+            python3 - <<'PY'
+          import hashlib, os, pathlib, zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          wheels=list((root/"native-gate-wheel").glob("*.whl")); assert len(wheels)==1
+          assert hashlib.sha256(wheels[0].read_bytes()).hexdigest()=="f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5"
+          with zipfile.ZipFile(wheels[0]) as z:
+              members=[n for n in z.namelist() if n.startswith("imageio_ffmpeg/binaries/ffmpeg") and not n.endswith("/")]
+              assert len(members)==1
+              out=root/"native-gate-ffmpeg-bin/ffmpeg"; out.write_bytes(z.read(members[0]));out.chmod(0o755)
+          PY
+            export PATH="$RUNNER_TEMP/native-gate-ffmpeg-bin:$PATH"
+            echo "$RUNNER_TEMP/native-gate-ffmpeg-bin" >> "$GITHUB_PATH"
+          fi
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=24 -f lavfi -i sine=frequency=997:sample_rate=48000 -t 12 -c:v libx264 -pix_fmt yuv420p -profile:v high -c:a aac -movflags +faststart "$RUNNER_TEMP/native-test.mp4" > "$RUNNER_TEMP/native-gate-media.log" 2>&1
+          test -s "$RUNNER_TEMP/native-test.mp4"
+          echo "PASS: synthetic fixture ready"
+      - name: Compile real native backend
+        id: hostcompile
+        working-directory: source
+        run: |
+          set -euo pipefail
+          swiftc -parse-as-library Sources/App/NativeSampleEpisode.swift tools/check_native_episode.swift -o "$RUNNER_TEMP/native-gate-host" > "$RUNNER_TEMP/native-gate-hostcompile.log" 2>&1 || {
+            python3 - <<'PY'
+          import os,re,pathlib
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"native-gate-hostcompile.log"
+          for line in p.read_text(errors="replace").splitlines():
+              m=re.search(r"(NativeSampleEpisode.swift|check_native_episode.swift):(\d+):\d+: error: (.+)",line)
+              if m:
+                  print(m.group(1)+":"+m.group(2)+": "+re.sub(r"https?://\S+","[URL]",m.group(3))[:180])
+          PY
+            echo "::error::Native backend compilation failed"; exit 1;
+          }
+          echo "PASS: actual backend host compile"
+      - name: Test native renderer with synthetic fixture
+        id: host
+        working-directory: source
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/native-gate-host" "$RUNNER_TEMP/native-test.mp4" > "$RUNNER_TEMP/native-gate-host.log" 2>&1 || {
+            grep -E '^PASS:|^FAIL:' "$RUNNER_TEMP/native-gate-host.log" | tail -n 8 || true
+            echo "::error::Native host runtime gate failed"; exit 1;
+          }
+          grep -E '^PASS:' "$RUNNER_TEMP/native-gate-host.log"
+      - name: Archive actual iPhone app
+        working-directory: source
+        run: |
+          set -euo pipefail
+          xcodebuild -project AnixartIOS.xcodeproj -scheme AnixartIOS -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/AnixartIOS.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/AnixartDerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            archive > "$RUNNER_TEMP/archive.log" 2>&1 || { echo "::error::Anixart archive failed"; exit 1; }
+          echo "PASS: actual Anixart iPhone archive"
+      - name: Verify unsigned arm64 IPA and version
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/private-beta/Payload"
+          app="$RUNNER_TEMP/private-beta/Payload/AnixartIOS.app"
+          ditto "$RUNNER_TEMP/AnixartIOS.xcarchive/Products/Applications/AnixartIOS.app" "$app"
+          /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist" | grep -qx iphoneos
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" | grep -qx 0.9.12
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -qx 95
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist" | grep -qx com.example.AnixartPersonal
+          lipo "$app/AnixartIOS" -verify_arch arm64
+          if find "$app" \( -iname '*torrent*' -o -iname '*vlc*' \) | grep -q .; then exit 1; fi
+          if otool -L "$app/AnixartIOS" | grep -Ei 'vlc|torrent|MediaMux|/usr/lib/swift/libswift(WebKit|SwiftUICore)\.dylib' >/dev/null; then exit 1; fi
+          cd "$RUNNER_TEMP/private-beta"
+          zip -qry Anixart-0.9.12-beta.2-unsigned.ipa Payload
+          unzip -tq Anixart-0.9.12-beta.2-unsigned.ipa >/dev/null
+          shasum -a 256 Anixart-0.9.12-beta.2-unsigned.ipa > SHA256SUMS.txt
+          echo "PASS: version 0.9.12 build 95, arm64, archive integrity and dependency exclusions"
+      - name: Compile integrated Debug simulator app
+        id: appcompile
+        working-directory: source
+        run: |
+          set -euo pipefail
+          errors() {
+            NATIVE_GATE_LOG="$1" python3 - <<'PY'
+          import os,re,pathlib
+          p=pathlib.Path(os.environ["NATIVE_GATE_LOG"])
+          for line in p.read_text(errors="replace").splitlines():
+              m=re.search(r"(NativeSampleEpisode.swift|PlaybackEngine.swift|PlayerScreen.swift|EpisodeDownloads.swift|AnixartApp.swift|ReleaseDetailView.swift):(\d+):\d+: error: (.+)",line)
+              if m:
+                  print(m.group(1)+":"+m.group(2)+": "+re.sub(r"https?://\S+","[URL]",m.group(3))[:180])
+          PY
+          }
+
+          xcodebuild -project AnixartIOS.xcodeproj -scheme AnixartIOS -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/native-gate-sim" CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- build > "$RUNNER_TEMP/native-gate-sim.log" 2>&1 || { errors "$RUNNER_TEMP/native-gate-sim.log"; echo "::error::Simulator compile failed"; exit 1; }
+          echo "PASS: actual Debug simulator app compiled"
+      - name: Exercise actual app native playback entry
+        id: app
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,pathlib,subprocess,shutil,time
+          root=pathlib.Path(os.environ["RUNNER_TEMP"]); bundle="com.example.AnixartPersonal"
+          def run(*args):
+              return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT).strip()
+          try:
+              sdk=run("xcrun","--sdk","iphonesimulator","--show-sdk-version").replace(".","-")
+              devices=json.loads(run("xcrun","simctl","list","devices","available","-j"))["devices"]
+              phones=[x for x in devices.get("com.apple.CoreSimulator.SimRuntime.iOS-"+sdk,[]) if x.get("isAvailable") and x["name"].startswith("iPhone")]
+              assert phones
+              i=(next((x for x in phones if x["state"]=="Booted"),None) or next((x for x in phones if x["name"]=="iPhone 17"),phones[0]))["udid"]
+              subprocess.run(["xcrun","simctl","bootstatus",i,"-b"],check=True,timeout=720,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              app=root/"native-gate-sim/Build/Products/Debug-iphonesimulator/AnixartIOS.app"
+              run("xcrun","simctl","install",i,str(app))
+              docs=pathlib.Path(run("xcrun","simctl","get_app_container",i,bundle,"data"))/"Documents"
+              docs.mkdir(exist_ok=True)
+              shutil.copyfile(root/"native-test.mp4",docs/"native-test.mp4")
+              result=docs/"native-episode-result.json"; result.unlink(missing_ok=True)
+              run("xcrun","simctl","launch",i,bundle,"--verify-native-episode")
+              for _ in range(450):
+                  if result.exists(): break
+                  time.sleep(0.2)
+              if not result.exists():
+                  print("FAIL: actual app did not return fixture result"); raise SystemExit(1)
+              checks=json.loads(result.read_text())
+              required={"registered_export_identity","changed_export_rejected","active_native","clock_moves","same_layer_after_rate","paused_clock","rapid_toggle_does_not_replace","resume_clock","seek_uses_native","seek_preserved_session_type","system_item_not_used","stop","opt_out","unsupported_fallback"}
+              for key in sorted(required): print(f"{key}: {checks.get(key) is True}")
+              assert required <= checks.keys() and all(checks[key] is True for key in required)
+              print("PASS: actual app native playback and fallback checks")
+          except (subprocess.CalledProcessError,subprocess.TimeoutExpired,AssertionError,FileNotFoundError):
+              print("FAIL: app gate setup or verification"); raise SystemExit(1)
+          finally:
+              if "i" in locals(): subprocess.run(["xcrun","simctl","terminate",i,bundle],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+          PY
+      - name: Reuse the integrated simulator build for both regression fixtures
+        run: |
+          set -euo pipefail
+          ln -s "$RUNNER_TEMP/native-gate-sim" "$RUNNER_TEMP/resume-cache-simulator"
+          ln -s "$RUNNER_TEMP/native-gate-sim" "$RUNNER_TEMP/skip-track-check"
+      - name: Actual iOS cache fixture with real player and synthetic origin
+        working-directory: source
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/ffmpeg-bin" "$RUNNER_TEMP/ffmpeg-wheel"
+            printf '%s\n' 'imageio-ffmpeg==0.8.2 --hash=sha256:f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5' > "$RUNNER_TEMP/ffmpeg-req.txt"
+            python3 -m pip --disable-pip-version-check download --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes --timeout 20 --retries 2 --dest "$RUNNER_TEMP/ffmpeg-wheel" -r "$RUNNER_TEMP/ffmpeg-req.txt" > "$RUNNER_TEMP/ffmpeg.log" 2>&1
+            python3 - <<'PY'
+          import hashlib, os, pathlib, zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          wheels=list((root/"ffmpeg-wheel").glob("*.whl")); assert len(wheels)==1
+          assert hashlib.sha256(wheels[0].read_bytes()).hexdigest()=="f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5"
+          with zipfile.ZipFile(wheels[0]) as z:
+              members=[n for n in z.namelist() if n.startswith("imageio_ffmpeg/binaries/ffmpeg") and not n.endswith("/")]
+              assert len(members)==1
+              out=root/"ffmpeg-bin/ffmpeg"; out.write_bytes(z.read(members[0]));out.chmod(0o755)
+          PY
+            export PATH="$RUNNER_TEMP/ffmpeg-bin:$PATH"
+            echo "$RUNNER_TEMP/ffmpeg-bin" >> "$GITHUB_PATH"
+          fi
+          python3 tools/check_resume_cache.py --simulator > "$RUNNER_TEMP/cache-simulator.log" 2>&1 || {
+            grep -E '^(PASS: |ORIGIN: |FAIL: |AssertionError:)' "$RUNNER_TEMP/cache-simulator.log" | head -n 25 || true
+            echo "::error::Actual iOS cache fixture failed"; exit 1;
+          }
+          grep -E '^PASS:' "$RUNNER_TEMP/cache-simulator.log"
+      - name: Test actual iOS UI fixture on simulator
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, subprocess
+          with open(os.path.join(os.environ["RUNNER_TEMP"],"simulator.log"),"w") as log:
+              subprocess.run(["python3","tools/check_skip_track_simulator.py"], stdout=log, stderr=subprocess.STDOUT,check=True,timeout=1200)
+          PY
+          grep -E '^PASS:' "$RUNNER_TEMP/simulator.log"
+      - name: Deliver only to private prerelease
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_REF"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+          if gh release view "$RELEASE_TAG" --repo "$SOURCE_REPO" >/dev/null 2>&1; then
+            echo "::error::Private beta tag already exists; refusing overwrite"
+            exit 1
+          fi
+          ipa="$RUNNER_TEMP/private-beta/Anixart-0.9.12-beta.2-unsigned.ipa"
+          gh release create "$RELEASE_TAG" "$ipa" "$RUNNER_TEMP/private-beta/SHA256SUMS.txt" \
+            --repo "$SOURCE_REPO" --target "$SOURCE_REF" --prerelease --latest=false \
+            --title "Anixart 0.9.12 beta 2 (95)" --notes-file source/docs/RELEASE_0.9.12-beta.2.md > "$RUNNER_TEMP/publish.log" 2>&1 || { echo "::error::Private prerelease upload failed"; exit 1; }
+          test "$(gh api "repos/$SOURCE_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha 2>/dev/null)" = "$SOURCE_REF"
+          gh release view "$RELEASE_TAG" --repo "$SOURCE_REPO" --json isPrerelease,isDraft,assets \
+            --jq '.isPrerelease and (.isDraft|not) and ([.assets[] | select(.name == "Anixart-0.9.12-beta.2-unsigned.ipa" and .size > 0)] | length == 1)' 2>/dev/null | grep -qx true
+          echo "PASS: verified private prerelease published; no public IPA or archive"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf source "$RUNNER_TEMP/private-beta" "$RUNNER_TEMP/AnixartIOS.xcarchive" "$RUNNER_TEMP/AnixartDerivedData" "$RUNNER_TEMP/skip-track-check" "$RUNNER_TEMP/resume-cache-simulator" "$RUNNER_TEMP/native-gate-sim" "$RUNNER_TEMP/native-gate-host" "$RUNNER_TEMP/native-test.mp4" "$RUNNER_TEMP/check-resume-cache" "$RUNNER_TEMP"/*.log
