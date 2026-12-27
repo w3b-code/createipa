@@ -103,6 +103,19 @@ jobs:
           }
           xcodebuild -project AnixartIOS.xcodeproj -scheme AnixartIOS -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/native-gate-device" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= build > "$RUNNER_TEMP/native-gate-device.log" 2>&1 || { errors "$RUNNER_TEMP/native-gate-device.log"; echo "::error::iPhone compile failed"; exit 1; }
           echo "PASS: actual iPhone arm64 app compiled"
+          # Start the real Simulator while its Debug build compiles, so the
+          # final gate does not pay a second serial cold-boot wait.
+          python3 - <<'PY'
+          import json,os,subprocess
+          sdk=subprocess.check_output(["xcrun","--sdk","iphonesimulator","--show-sdk-version"],text=True).strip().replace(".","-")
+          devices=json.loads(subprocess.check_output(["xcrun","simctl","list","devices","available","-j"],text=True))["devices"]
+          phones=[x for x in devices.get("com.apple.CoreSimulator.SimRuntime.iOS-"+sdk,[]) if x.get("isAvailable") and x["name"].startswith("iPhone")]
+          if phones:
+              target=(next((x for x in phones if x["state"]=="Booted"),None) or next((x for x in phones if x["name"]=="iPhone 17"),phones[0]))
+              with open(os.environ["GITHUB_ENV"],"a") as out: out.write("NATIVE_SIM_ID="+target["udid"]+"\n")
+              if target["state"]!="Booted": subprocess.run(["xcrun","simctl","boot",target["udid"]],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              print("Simulator preboot requested")
+          PY
           xcodebuild -project AnixartIOS.xcodeproj -scheme AnixartIOS -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/native-gate-sim" CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- build > "$RUNNER_TEMP/native-gate-sim.log" 2>&1 || { errors "$RUNNER_TEMP/native-gate-sim.log"; echo "::error::Simulator compile failed"; exit 1; }
           echo "PASS: actual Debug simulator app compiled"
       - name: Exercise actual app native playback entry
@@ -120,7 +133,8 @@ jobs:
               devices=json.loads(run("xcrun","simctl","list","devices","available","-j"))["devices"]
               phones=[x for x in devices.get("com.apple.CoreSimulator.SimRuntime.iOS-"+sdk,[]) if x.get("isAvailable") and x["name"].startswith("iPhone")]
               assert phones
-              i=(next((x for x in phones if x["state"]=="Booted"),None) or next((x for x in phones if x["name"]=="iPhone 17"),phones[0]))["udid"]
+              i=os.environ.get("NATIVE_SIM_ID") or (next((x for x in phones if x["state"]=="Booted"),None) or next((x for x in phones if x["name"]=="iPhone 17"),phones[0]))["udid"]
+              assert any(x["udid"]==i for x in phones)
               subprocess.run(["xcrun","simctl","bootstatus",i,"-b"],check=True,timeout=720,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
               app=root/"native-gate-sim/Build/Products/Debug-iphonesimulator/AnixartIOS.app"
               run("xcrun","simctl","install",i,str(app))
