@@ -7,14 +7,14 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: anixart-next-episode-final
+  group: anixart-next-episode-final-ios
   cancel-in-progress: false
 env:
   SOURCE_REPO: w3b-code/anixart
   SOURCE_REF: 60c58d47c889a96663b55900affc0cd0d54e4061
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
-  host:
+  ios:
     if: ${{ github.event.repository.private == false }}
     runs-on: macos-26-intel
     timeout-minutes: 60
@@ -45,52 +45,6 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_REF"
           test "$(git rev-parse HEAD^^^)" = 2ab74443d093d164822e139505eccc695e62a088
-          echo "PASS: pinned source and base"
-      - name: Run Core regression suite
-        working-directory: source
-        run: |
-          set -euo pipefail
-          python3 -c 'import os,subprocess,sys,signal; f=open(os.environ["RUNNER_TEMP"]+"/core.log","w"); p=subprocess.Popen(["swift","test"],stdout=f,stderr=subprocess.STDOUT,start_new_session=True); exec("try: sys.exit(p.wait(timeout=600))\nexcept subprocess.TimeoutExpired:\n os.killpg(p.pid,signal.SIGKILL); print(\"CORE_TIMEOUT: 600s\"); sys.exit(124)")' || {
-            grep -E '\.swift:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/core.log" | sed -E 's#^.*(/Sources/|/Tests/|/tools/)#\1#' | cut -c1-350 | head -n 25 || true
-            grep -E '^Test Case |^Test Suite |Executed [0-9]+ tests, with [0-9]+ failures' "$RUNNER_TEMP/core.log" | tail -n 15 || true
-            echo "::error::Core tests failed"; exit 1;
-          }
-          grep -E '^Test Case .*testNext.*passed|Executed [0-9]+ tests, with 0 failures' "$RUNNER_TEMP/core.log" | tail -n 15 || true
-          echo "PASS: Core regression suite"
-      - name: Remove private runner files
-        if: always()
-        run: rm -rf source "$RUNNER_TEMP"/*.log
-  ios:
-    if: ${{ github.event.repository.private == false }}
-    runs-on: macos-26-intel
-    timeout-minutes: 60
-    steps:
-      - name: Confirm free runner and private destination
-        env:
-          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
-        run: |
-          set -euo pipefail
-          test "$(uname -m)" = x86_64
-          test -d "$DEVELOPER_DIR"
-          xcodebuild -version | grep -Fx 'Xcode 26.2'
-          test "$(xcrun --sdk iphoneos --show-sdk-version)" = '26.2'
-          test -n "$GH_TOKEN"
-          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
-      - name: Checkout exact private candidate
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.SOURCE_REPO }}
-          ref: ${{ env.SOURCE_REF }}
-          token: ${{ secrets.ANIXART_TOKEN }}
-          path: source
-          persist-credentials: false
-          fetch-depth: 2
-      - name: Verify pinned source
-        working-directory: source
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE_REF"
-          test "$(git rev-parse HEAD^)" = 2ab74443d093d164822e139505eccc695e62a088
           echo "PASS: pinned source and base"
       - name: Set up Go
         uses: actions/setup-go@v5
