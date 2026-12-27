@@ -1,0 +1,133 @@
+name: Validate HLS cache (private source)
+on:
+  push:
+    branches: [test/anixart-resume-cache]
+    paths: ['.github/workflows/anixart-resume-cache.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: anixart-resume-cache
+  cancel-in-progress: false
+env:
+  SOURCE_REPO: w3b-code/anixart
+  SOURCE_REF: 05d3c4d95c3697f69a20002de2ad8389b5408214
+  DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+jobs:
+  build:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - name: Confirm free runner and private destination
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | grep -Fx 'Xcode 26.2'
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = '26.2'
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+      - name: Checkout exact private candidate
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Verify pinned source
+        working-directory: source
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: source/media-mux/go.mod
+          cache: false
+      - name: Test mux and build native framework
+        working-directory: source
+        run: |
+          set -euo pipefail
+          (cd media-mux && go test -mod=readonly ./... && go list -mod=readonly -deps ./... && go list -mod=readonly -m all) > "$RUNNER_TEMP/mux.log" 2>&1 || { echo "::error::MediaMux tests/dependency check failed"; exit 1; }
+          if grep -Ei 'anacrolix|torrent|webrtc|vlc' "$RUNNER_TEMP/mux.log" >/dev/null; then echo "::error::Unexpected dependency"; exit 1; fi
+          python3 tools/build_native_deps.py > "$RUNNER_TEMP/native.log" 2>&1 || { echo "::error::MediaMux build failed"; exit 1; }
+          echo "PASS: mux tests, dependency guard and native framework"
+      - name: Generate project and verify configuration
+        working-directory: source
+        run: |
+          set -euo pipefail
+          (python3 tools/generate_project.py && python3 tools/verify_project.py && grep -q 'framework MediaMux' AnixartIOS.xcodeproj/project.pbxproj) > "$RUNNER_TEMP/project.log" 2>&1 || { echo "::error::Project verification failed"; exit 1; }
+          echo "PASS: project configuration"
+      - name: Run Core regression suite
+        working-directory: source
+        run: |
+          set -euo pipefail
+          swift test > "$RUNNER_TEMP/core.log" 2>&1 || {
+            grep -E '\.swift:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/core.log" | sed -E 's#^.*(/Sources/|/Tests/|/tools/)#\1#' | cut -c1-240 | head -n 25 || true
+            grep -E '^Test Case .*failed|Executed [0-9]+ tests, with [0-9]+ failures' "$RUNNER_TEMP/core.log" | tail -n 10 || true
+            echo "::error::Core tests failed"; exit 1;
+          }
+          grep -E '^Test Case .*testPlaybackRatePolicyAvoidsDuplicateResumeAndRespectsIntent.*passed|Executed [0-9]+ tests, with 0 failures' "$RUNNER_TEMP/core.log" | tail -n 8 || true
+          echo "PASS: Core regression suite"
+      - name: Verify actual cached AVPlayer HLS playback
+        working-directory: source
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/ffmpeg-bin" "$RUNNER_TEMP/ffmpeg-wheel"
+            printf '%s\n' 'imageio-ffmpeg==0.8.2 --hash=sha256:f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5' > "$RUNNER_TEMP/ffmpeg-req.txt"
+            python3 -m pip --disable-pip-version-check download --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes --timeout 20 --retries 2 --dest "$RUNNER_TEMP/ffmpeg-wheel" -r "$RUNNER_TEMP/ffmpeg-req.txt" > "$RUNNER_TEMP/ffmpeg.log" 2>&1
+            python3 - <<'PY'
+          import hashlib, os, pathlib, zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          wheels=list((root/"ffmpeg-wheel").glob("*.whl")); assert len(wheels)==1
+          assert hashlib.sha256(wheels[0].read_bytes()).hexdigest()=="f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5"
+          with zipfile.ZipFile(wheels[0]) as z:
+              members=[n for n in z.namelist() if n.startswith("imageio_ffmpeg/binaries/ffmpeg") and not n.endswith("/")]
+              assert len(members)==1
+              out=root/"ffmpeg-bin/ffmpeg"; out.write_bytes(z.read(members[0]));out.chmod(0o755)
+          PY
+            export PATH="$RUNNER_TEMP/ffmpeg-bin:$PATH"
+            echo "$RUNNER_TEMP/ffmpeg-bin" >> "$GITHUB_PATH"
+          fi
+          swiftc -parse-as-library Sources/Core/*.swift tools/check_resume_cache.swift -o "$RUNNER_TEMP/check-resume-cache" > "$RUNNER_TEMP/cache-compile.log" 2>&1 || {
+            grep -E '\.swift:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/cache-compile.log" | sed -E 's#^.*(/Sources/|/Tests/|/tools/)#\1#' | cut -c1-240 | head -n 20 || true
+            echo "::error::Cache transport compile failed"; exit 1;
+          }
+          python3 tools/check_resume_cache.py "$RUNNER_TEMP/check-resume-cache" > "$RUNNER_TEMP/cache-test.log" 2>&1 || {
+            grep -E '^(PASS: |FAIL: resume cache|AssertionError:)' "$RUNNER_TEMP/cache-test.log" | head -n 10 || true
+            echo "::error::Actual cache playback check failed"; exit 1;
+          }
+          grep -E '^PASS:' "$RUNNER_TEMP/cache-test.log"
+      - name: Archive actual iPhone app
+        working-directory: source
+        run: |
+          set -euo pipefail
+          xcodebuild -project AnixartIOS.xcodeproj -scheme AnixartIOS -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/AnixartIOS.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/AnixartDerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            archive > "$RUNNER_TEMP/archive.log" 2>&1 || {
+            grep -E '\.swift:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/archive.log" | sed -E 's#^.*(/Sources/)#\1#' | cut -c1-240 | head -n 20 || true
+            echo "::error::Anixart archive failed"; exit 1;
+          }
+          echo "PASS: actual Anixart iPhone archive"
+      - name: Actual iOS cache fixture with real player and synthetic origin
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python3 tools/check_resume_cache.py --simulator > "$RUNNER_TEMP/cache-simulator.log" 2>&1 || {
+            grep -E '^(PASS: |FAIL: |AssertionError:)' "$RUNNER_TEMP/cache-simulator.log" | head -n 25 || true
+            echo "::error::Actual iOS cache fixture failed"; exit 1;
+          }
+          grep -E '^PASS:' "$RUNNER_TEMP/cache-simulator.log"
+      - name: Verify arm64 archive and remove private runner files
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/AnixartIOS.xcarchive/Products/Applications/AnixartIOS.app"
+          lipo "$app/AnixartIOS" -verify_arch arm64
+          echo "PASS: actual arm64 iPhone compile, no publication or artifacts"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf source "$RUNNER_TEMP/AnixartIOS.xcarchive" "$RUNNER_TEMP/AnixartDerivedData" "$RUNNER_TEMP/check-resume-cache" "$RUNNER_TEMP/resume-cache-simulator" "$RUNNER_TEMP"/*.log
