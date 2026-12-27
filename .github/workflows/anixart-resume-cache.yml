@@ -7,11 +7,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: anixart-next-episode
+  group: anixart-next-episode-final
   cancel-in-progress: false
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: c7fc9fa70ab0b48272c755a28cb8f476012303c1
+  SOURCE_REF: 60c58d47c889a96663b55900affc0cd0d54e4061
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   host:
@@ -38,13 +38,13 @@ jobs:
           token: ${{ secrets.ANIXART_TOKEN }}
           path: source
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 4
       - name: Verify pinned source
         working-directory: source
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_REF"
-          test "$(git rev-parse HEAD^)" = 2ab74443d093d164822e139505eccc695e62a088
+          test "$(git rev-parse HEAD^^^)" = 2ab74443d093d164822e139505eccc695e62a088
           echo "PASS: pinned source and base"
       - name: Run Core regression suite
         working-directory: source
@@ -150,6 +150,15 @@ jobs:
             echo "::error::Actual iOS cache fixture failed"; exit 1;
           }
           grep -E '^(PASS:|ORIGIN:|NEXT ORIGIN:|SIM:)' "$RUNNER_TEMP/cache-simulator.log"
+      - name: Regression of 24h same episode resume
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python3 tools/check_resume_cache.py --simulator > "$RUNNER_TEMP/cache-regression.log" 2>&1 || {
+            grep -E '^(PASS: |ORIGIN: |SIM: |FAIL: |AssertionError:)' "$RUNNER_TEMP/cache-regression.log" | tail -n 35 || true
+            echo "::error::Existing iOS resume failed"; exit 1;
+          }
+          grep -E '^(PASS:|ORIGIN:|SIM:)' "$RUNNER_TEMP/cache-regression.log"
       - name: Remove private runner files
         if: always()
         run: rm -rf source "$RUNNER_TEMP/AnixartIOS.xcarchive" "$RUNNER_TEMP/AnixartDerivedData" "$RUNNER_TEMP/check-resume-cache" "$RUNNER_TEMP/resume-cache-simulator" "$RUNNER_TEMP"/*.log
