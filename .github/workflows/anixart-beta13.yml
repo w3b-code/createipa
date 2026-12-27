@@ -1,0 +1,180 @@
+name: Build Anixart 0.9.13 beta 1 (private output)
+on:
+  push:
+    branches: [build/anixart-beta13]
+    paths: ['.github/workflows/anixart-beta13.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: anixart-beta13
+  cancel-in-progress: true
+env:
+  SOURCE_REPO: w3b-code/anixart
+  SOURCE_REF: 740f3a3d736d9891a9ed4e9f28ce7ebd0bc88952
+  RELEASE_TAG: v0.9.13-beta.1
+  DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+jobs:
+  build:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-26-intel
+    timeout-minutes: 70
+    steps:
+      - name: Confirm free runner and private destination
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | grep -Fx 'Xcode 26.2'
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = '26.2'
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+      - name: Checkout exact private candidate
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Verify pinned source
+        working-directory: source
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+      - name: Verify bare project reproducibility
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python3 tools/generate_project.py > "$RUNNER_TEMP/bare-project.log" 2>&1
+          git diff --exit-code -- AnixartIOS.xcodeproj/project.pbxproj Info.plist PrivacyInfo.xcprivacy >/dev/null || { echo "::error::Tracked generated project differs"; exit 1; }
+          echo "PASS: reproducible bare project"
+      - name: Verify exact candidate and independent acceptance evidence
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+          BUILDER_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,json,os,subprocess
+          env=os.environ.copy()
+          source_repo=env["SOURCE_REPO"]; builder=env["GITHUB_REPOSITORY"]
+          final=env["SOURCE_REF"]
+          tested="f97959d85ad162073e44663c812a7eb8972a3f38"
+          def api(path,token):
+              proc=subprocess.run(["gh","api",path],env=dict(env,GH_TOKEN=token),capture_output=True,check=True)
+              return json.loads(proc.stdout)
+          def tree(rev):
+              result=api(f"repos/{source_repo}/git/trees/{rev}?recursive=1",env["GH_TOKEN"])
+              assert not result["truncated"]
+              return {v["path"]:(v["mode"],v["sha"]) for v in result["tree"] if v["type"]=="blob"}
+          a,b=map(tree,(tested,final))
+          changed={k for k in a.keys()|b.keys() if a.get(k)!=b.get(k)}
+          assert changed=={"README.md","docs/RELEASE_0.9.13-beta.1.md"}
+          token=env["BUILDER_TOKEN"]
+          run_id=52141605345
+          run=api(f"repos/{builder}/actions/runs/{run_id}",token)
+          assert run["status"]=="completed" and run["conclusion"]=="success"
+          assert run["head_sha"]=="1db5a759d298276d29c33e0c06845a072e577ddb"
+          path=run["path"].split("@",1)[0]
+          blob=api(f"repos/{builder}/contents/{path}?ref={run['head_sha']}",token)
+          workflow=base64.b64decode(blob["content"]).decode()
+          assert f"SOURCE_REF: {tested}" in workflow
+          assert "macos-26-intel" in workflow
+          required={
+              161233693422:("archive",["Core tests and stable source clock","Archive actual arm64 Release without diagnostic fixtures","Compile actual iPhone Debug physical verification code"]),
+              161233693735:("simulator (native)",["Compile actual Simulator fixture app","Exercise actual app native playback entry"]),
+              161233693747:("simulator (resume)",["Regression of 24h same episode resume"]),
+              161255250873:("simulator (next)",["Actual iOS cache fixture with real player and synthetic origin"]),
+              161255251371:("simulator (park)",["Actual retained AVPlayer park and adopt with delayed origin"])}
+          for job_id,(job_name,steps) in required.items():
+              job=api(f"repos/{builder}/actions/jobs/{job_id}",token)
+              assert job["run_id"]==run_id and job["conclusion"]=="success" and job["name"]==job_name
+              completed={s["name"]:s["conclusion"] for s in job["steps"]}
+              for name in ["Verify pinned source",*steps]: assert completed[name]=="success",name
+          artifacts=api(f"repos/{builder}/actions/runs/{run_id}/artifacts",token)
+          assert artifacts["total_count"]==0
+          print("PASS: verified exact source and all five startup gates; only documentation differs; native physical Metal and actual iPhone remain unverified")
+          PY
+          grep -F '@AppStorage("player.nativeHLS") private var onlineNativePlayback = false' Sources/App/PlayerScreen.swift >/dev/null
+          grep -F 'Эксперимент' Sources/App/PlayerScreen.swift >/dev/null || grep -F 'эксперимент' Sources/App/PlayerScreen.swift >/dev/null
+          grep -F 'фактический вывод Metal' docs/RELEASE_0.9.13-beta.1.md >/dev/null
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: source/media-mux/go.mod
+          cache: false
+      - name: Test mux and build native framework
+        working-directory: source
+        run: |
+          set -euo pipefail
+          (cd media-mux && go test -mod=readonly ./... && go list -mod=readonly -deps ./... && go list -mod=readonly -m all) > "$RUNNER_TEMP/mux.log" 2>&1 || { echo "::error::MediaMux tests/dependency check failed"; exit 1; }
+          if grep -Ei 'anacrolix|torrent|webrtc|vlc' "$RUNNER_TEMP/mux.log" >/dev/null; then echo "::error::Unexpected dependency"; exit 1; fi
+          python3 tools/build_native_deps.py > "$RUNNER_TEMP/native.log" 2>&1 || { echo "::error::MediaMux build failed"; exit 1; }
+          echo "PASS: mux tests, dependency guard and native framework"
+      - name: Generate project and verify configuration
+        working-directory: source
+        run: |
+          set -euo pipefail
+          (python3 tools/generate_project.py && python3 tools/verify_project.py && grep -q 'framework MediaMux' AnixartIOS.xcodeproj/project.pbxproj) > "$RUNNER_TEMP/project.log" 2>&1 || { echo "::error::Project verification failed"; exit 1; }
+          echo "PASS: project configuration"
+      - name: Archive actual iPhone app
+        working-directory: source
+        run: |
+          set -euo pipefail
+          xcodebuild -project AnixartIOS.xcodeproj -scheme AnixartIOS -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/AnixartIOS.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/AnixartDerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            archive > "$RUNNER_TEMP/archive.log" 2>&1 || { echo "::error::Anixart archive failed"; exit 1; }
+          echo "PASS: actual Anixart iPhone archive"
+      - name: Verify unsigned arm64 IPA and version
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/private-beta/Payload"
+          app="$RUNNER_TEMP/private-beta/Payload/AnixartIOS.app"
+          ditto "$RUNNER_TEMP/AnixartIOS.xcarchive/Products/Applications/AnixartIOS.app" "$app"
+          /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist" | grep -qx iphoneos
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" | grep -qx 0.9.13
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -qx 97
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist" | grep -qx com.example.AnixartPersonal
+          lipo "$app/AnixartIOS" -verify_arch arm64
+          if find "$app" -iname '*native*verification*' | grep -q .; then echo "::error::debug fixture in Release"; exit 1; fi
+          if find "$app" \( -iname '*torrent*' -o -iname '*vlc*' \) | grep -q .; then exit 1; fi
+          if otool -L "$app/AnixartIOS" | grep -Ei 'vlc|torrent|MediaMux|/usr/lib/swift/libswift(WebKit|SwiftUICore)\.dylib' >/dev/null; then exit 1; fi
+          cd "$RUNNER_TEMP/private-beta"
+          zip -qry Anixart-0.9.13-beta.1-unsigned.ipa Payload
+          unzip -tq Anixart-0.9.13-beta.1-unsigned.ipa >/dev/null
+          shasum -a 256 Anixart-0.9.13-beta.1-unsigned.ipa > SHA256SUMS.txt
+          echo "PASS: version 0.9.13 build 97, arm64, archive integrity and dependency exclusions"
+      - name: Deliver only to private prerelease
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_REF"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+          if gh release view "$RELEASE_TAG" --repo "$SOURCE_REPO" >/dev/null 2>&1; then
+            echo "::error::Private beta tag already exists; refusing overwrite"
+            exit 1
+          fi
+          ipa="$RUNNER_TEMP/private-beta/Anixart-0.9.13-beta.1-unsigned.ipa"
+          gh release create "$RELEASE_TAG" "$ipa" "$RUNNER_TEMP/private-beta/SHA256SUMS.txt" \
+            --repo "$SOURCE_REPO" --target "$SOURCE_REF" --prerelease --latest=false \
+            --title "Anixart 0.9.13 beta 1 (97)" --notes-file source/docs/RELEASE_0.9.13-beta.1.md > "$RUNNER_TEMP/publish.log" 2>&1 || { echo "::error::Private prerelease upload failed"; exit 1; }
+          test "$(gh api "repos/$SOURCE_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha 2>/dev/null)" = "$SOURCE_REF"
+          gh release view "$RELEASE_TAG" --repo "$SOURCE_REPO" --json isPrerelease,isDraft,assets \
+            --jq '.isPrerelease and (.isDraft|not) and ([.assets[] | select(.name == "Anixart-0.9.13-beta.1-unsigned.ipa" and .size > 0)] | length == 1)' 2>/dev/null | grep -qx true
+          local_size="$(stat -f %z "$ipa")"
+          remote_size="$(gh api "repos/$SOURCE_REPO/releases/tags/$RELEASE_TAG" --jq '.assets[] | select(.name == "Anixart-0.9.13-beta.1-unsigned.ipa" and .state == "uploaded") | .size' 2>/dev/null)"
+          test "$local_size" = "$remote_size"
+          test "$(gh api "repos/$SOURCE_REPO/releases/tags/$RELEASE_TAG" --jq '[.assets[] | select(.name == "SHA256SUMS.txt" and .state == "uploaded" and .size > 0)] | length' 2>/dev/null)" = 1
+          mkdir -p "$RUNNER_TEMP/private-beta/verify"
+          gh release download "$RELEASE_TAG" --repo "$SOURCE_REPO" --pattern SHA256SUMS.txt --dir "$RUNNER_TEMP/private-beta/verify" >/dev/null 2>&1
+          cmp "$RUNNER_TEMP/private-beta/SHA256SUMS.txt" "$RUNNER_TEMP/private-beta/verify/SHA256SUMS.txt"
+          echo "Verified private IPA bytes=$remote_size"
+          echo "PASS: verified private prerelease published; no public IPA or archive"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf source "$RUNNER_TEMP/private-beta" "$RUNNER_TEMP/AnixartIOS.xcarchive" "$RUNNER_TEMP/AnixartDerivedData" "$RUNNER_TEMP/skip-track-check" "$RUNNER_TEMP/resume-cache-simulator" "$RUNNER_TEMP/native-gate-sim" "$RUNNER_TEMP/native-gate-host" "$RUNNER_TEMP/native-test.mp4" "$RUNNER_TEMP/check-resume-cache" "$RUNNER_TEMP"/*.log
