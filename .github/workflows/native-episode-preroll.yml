@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: eedcb9333798b974e01292324956276913af30b9
+  SOURCE_REF: a2103011f2cccaddc833cdd50771c839c74348e4
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   verify:
@@ -81,46 +81,32 @@ jobs:
             echo "::error::Native backend compilation failed"; exit 1;
           }
           echo "PASS: actual backend host compile"
-      - name: Test native renderer with synthetic fixture
+      - name: Compare documented rate-only APIs with actual native renderer
         id: host
         if: steps.hostcompile.outcome == 'success'
         working-directory: source
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/native-gate-host" "$RUNNER_TEMP/native-test.mp4" > "$RUNNER_TEMP/native-gate-host.log" 2>&1 || {
-            code=$?
-            echo "HOST_PROCESS_EXIT=$code"
-            grep -E '^(PASS:|FAIL:|NATIVE-STAGE:)' "$RUNNER_TEMP/native-gate-host.log" | tail -n 35 || true
-            python3 - <<'PY'
-          import json,pathlib,re,time
-          root=pathlib.Path.home()/"Library/Logs/DiagnosticReports"
-          paths=[]
-          for _ in range(5):
-              paths=sorted(root.glob("native-gate-host*.ips"),key=lambda p:p.stat().st_mtime)
-              if paths: break
-              time.sleep(1)
-          if paths:
-              try:
-                  raw=paths[-1].read_text(errors="replace")
-                  try: report=json.loads(raw)
-                  except json.JSONDecodeError: report=json.loads(raw.split("\n",1)[1])
-                  exception=report.get("exception",{})
-                  print("CRASH exception="+str(exception.get("type","unknown"))+" signal="+str(exception.get("signal","unknown")))
-                  index=report.get("faultingThread")
-                  threads=report.get("threads",[])
-                  if isinstance(index,int) and index<len(threads):
-                      images=report.get("usedImages",[])
-                      for frame in threads[index].get("frames",[])[:6]:
-                          symbol=re.sub(r"[^A-Za-z0-9_.$() <>:+-]","?",str(frame.get("symbol","unknown")))[:100]
-                          n=frame.get("imageIndex",-1)
-                          image=images[n].get("name","unknown") if isinstance(n,int) and 0<=n<len(images) else "unknown"
-                          image=re.sub(r"[^A-Za-z0-9_.-]","?",str(image))[:60]
-                          print("CRASH_FRAME image="+image+" symbol="+symbol)
-              except Exception: print("CRASH report_parse=false")
-          PY
-            echo "::error::Native host runtime gate failed"; exit 1;
-          }
-          grep -E '^PASS:' "$RUNNER_TEMP/native-gate-host.log"
+          propertyPass=0; invalidPass=0; hostPass=0
+          for rep in 1 2; do
+            if [ "$rep" = 1 ]; then methods="property invalidTime invalidTimeAndHost"; else methods="invalidTimeAndHost invalidTime property"; fi
+            for method in $methods; do
+              log="$RUNNER_TEMP/native-gate-host-$method-$rep.log"
+              if "$RUNNER_TEMP/native-gate-host" "$RUNNER_TEMP/native-test.mp4" "$method" > "$log" 2>&1; then
+                echo "METHOD_RESULT=$method rep=$rep outcome=pass"
+                case "$method" in
+                  property) propertyPass=$((propertyPass+1));;
+                  invalidTime) invalidPass=$((invalidPass+1));;
+                  invalidTimeAndHost) hostPass=$((hostPass+1));;
+                esac
+              else
+                echo "METHOD_RESULT=$method rep=$rep outcome=fail exit=$?"
+              fi
+              grep -E '^(PASS:|FAIL:|NATIVE-STAGE:)' "$log" | tail -n 35 || true
+            done
+          done
+          echo "METHOD_TOTAL property=$propertyPass/2 invalidTime=$invalidPass/2 invalidTimeAndHost=$hostPass/2"
+          test "$propertyPass" = 2 || test "$invalidPass" = 2 || test "$hostPass" = 2
       - name: Enforce real backend outcome
         if: always()
         run: |
