@@ -1,0 +1,114 @@
+name: Native readiness and progressive MP4 (private source)
+on:
+  push:
+    branches: [test/native-episode-preroll]
+    paths: ['.github/workflows/native-episode-preroll.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-episode-preroll-diagnostic
+  cancel-in-progress: false
+env:
+  SOURCE_REPO: w3b-code/anixart
+  SOURCE_REF: 715df391bcd2cb4990e0d40f41b6e4ee073d9663
+  DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+jobs:
+  verify:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - name: Confirm free runner and private source
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | grep -Fx 'Xcode 26.2'
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = '26.2'
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+      - name: Checkout pinned private candidate
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Verify pinned source
+        working-directory: source
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+      - name: Generate synthetic media
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/native-gate-ffmpeg-bin" "$RUNNER_TEMP/native-gate-wheel"
+            printf '%s\n' 'imageio-ffmpeg==0.8.2 --hash=sha256:f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5' > "$RUNNER_TEMP/native-gate-req.txt"
+            python3 -m pip --disable-pip-version-check download --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes --timeout 20 --retries 2 --dest "$RUNNER_TEMP/native-gate-wheel" -r "$RUNNER_TEMP/native-gate-req.txt" > "$RUNNER_TEMP/native-gate-ffmpeg.log" 2>&1
+            python3 - <<'PY'
+          import hashlib, os, pathlib, zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          wheels=list((root/"native-gate-wheel").glob("*.whl")); assert len(wheels)==1
+          assert hashlib.sha256(wheels[0].read_bytes()).hexdigest()=="f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5"
+          with zipfile.ZipFile(wheels[0]) as z:
+              members=[n for n in z.namelist() if n.startswith("imageio_ffmpeg/binaries/ffmpeg") and not n.endswith("/")]
+              assert len(members)==1
+              out=root/"native-gate-ffmpeg-bin/ffmpeg"; out.write_bytes(z.read(members[0]));out.chmod(0o755)
+          PY
+            export PATH="$RUNNER_TEMP/native-gate-ffmpeg-bin:$PATH"
+            echo "$RUNNER_TEMP/native-gate-ffmpeg-bin" >> "$GITHUB_PATH"
+          fi
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=24 -f lavfi -i sine=frequency=997:sample_rate=48000 -t 12 -c:v libx264 -pix_fmt yuv420p -profile:v high -c:a aac -movflags +faststart "$RUNNER_TEMP/native-test.mp4" > "$RUNNER_TEMP/native-gate-media.log" 2>&1
+          test -s "$RUNNER_TEMP/native-test.mp4"
+          echo "PASS: synthetic fixture ready"
+      - name: Compile real native backend
+        id: hostcompile
+        working-directory: source
+        run: |
+          set -euo pipefail
+          swiftc -parse-as-library Sources/App/NativeSampleEpisode.swift tools/check_native_episode.swift -o "$RUNNER_TEMP/native-gate-host" > "$RUNNER_TEMP/native-gate-hostcompile.log" 2>&1 || {
+            python3 - <<'PY'
+          import os,re,pathlib
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"native-gate-hostcompile.log"
+          for line in p.read_text(errors="replace").splitlines():
+              m=re.search(r"(NativeSampleEpisode.swift|check_native_episode.swift):(\d+):\d+: error: (.+)",line)
+              if m:
+                  print(m.group(1)+":"+m.group(2)+": "+re.sub(r"https?://\S+","[URL]",m.group(3))[:180])
+          PY
+            echo "::error::Native backend compilation failed"; exit 1;
+          }
+          echo "PASS: actual backend host compile"
+      - name: Test native renderer with synthetic fixture
+        id: host
+        if: steps.hostcompile.outcome == 'success'
+        working-directory: source
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/native-gate-host" "$RUNNER_TEMP/native-test.mp4" > "$RUNNER_TEMP/native-gate-host.log" 2>&1 || {
+            grep -E '^PASS:|^FAIL:' "$RUNNER_TEMP/native-gate-host.log" | tail -n 8 || true
+            echo "::error::Native host runtime gate failed"; exit 1;
+          }
+          grep -E '^PASS:' "$RUNNER_TEMP/native-gate-host.log"
+      - name: Explore progressive HTTP MP4 reader capability (local synthetic)
+        continue-on-error: true
+        working-directory: source
+        run: |
+          set -euo pipefail
+          swiftc -parse-as-library tools/check_progressive_reader.swift -o "$RUNNER_TEMP/native-gate-progressive" > "$RUNNER_TEMP/native-gate-progressive-compile.log" 2>&1 || { echo "PROGRESSIVE probe_compile=false"; exit 1; }
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1280x720:rate=24 -f lavfi -i sine=frequency=997:sample_rate=48000 -t 35 -c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p -c:a aac -movflags +faststart "$RUNNER_TEMP/native-gate-progressive.mp4" > "$RUNNER_TEMP/native-gate-progressive-media.log" 2>&1
+          python3 tools/check_progressive_reader.py "$RUNNER_TEMP/native-gate-progressive" "$RUNNER_TEMP/native-gate-progressive.mp4" > "$RUNNER_TEMP/native-gate-progressive.log" 2>&1
+          grep '^PROGRESSIVE ' "$RUNNER_TEMP/native-gate-progressive.log"
+      - name: Enforce real backend outcome
+        if: always()
+        run: |
+          echo "HOST_COMPILE_OUTCOME=${{ steps.hostcompile.outcome }}"
+          echo "HOST_RUNTIME_OUTCOME=${{ steps.host.outcome }}"
+          test "${{ steps.hostcompile.outcome }}" = success
+          test "${{ steps.host.outcome }}" = success
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf source "$RUNNER_TEMP/native-gate-"* "$RUNNER_TEMP/native-test.mp4"
