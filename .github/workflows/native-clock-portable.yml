@@ -1,0 +1,52 @@
+name: Native clock portable deterministic gate (private source)
+on:
+  push:
+    branches: [test/native-clock-portable]
+    paths: ['.github/workflows/native-clock-portable.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-clock-portable
+  cancel-in-progress: true
+env:
+  SOURCE_REPO: w3b-code/anixart
+  SOURCE_REF: 176cc75ddc6818d221e65ec3f0a91e1e2227a8f6
+jobs:
+  verify:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Confirm private source
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+      - name: Checkout pinned private candidate
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Verify C exact source cursor, timestamp discontinuity and pitch
+        working-directory: source/tools/stable-clock
+        run: |
+          set -euo pipefail
+          test "$(git -C ../.. rev-parse HEAD)" = "$SOURCE_REF"
+          clang -std=c11 -O2 -Wall -Wextra -Werror stable_clock.c test_stable_clock.c -lm -o "$RUNNER_TEMP/native-clock-unit" > "$RUNNER_TEMP/native-clock-compile.log" 2>&1 || {
+            grep -E '^(stable_clock.c|test_stable_clock.c):[[:digit:]]+:[[:digit:]]+: error:' "$RUNNER_TEMP/native-clock-compile.log" | cut -c1-220 || true
+            exit 1
+          }
+          "$RUNNER_TEMP/native-clock-unit" > "$RUNNER_TEMP/native-clock-unit.log" 2>&1 || {
+            grep -E '^(PASS:|FAIL:|PITCH:)' "$RUNNER_TEMP/native-clock-unit.log" | tail -n 40 || true
+            exit 1
+          }
+          grep -E '^(PASS:|PITCH:)' "$RUNNER_TEMP/native-clock-unit.log"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf source "$RUNNER_TEMP/native-clock-"*
