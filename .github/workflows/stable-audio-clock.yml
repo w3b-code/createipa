@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 4cdf8cc669bf9813ab28750a3e8e680d64496024
+  SOURCE_REF: 72b7a0751b1b6ae3c0402164b5687a96f18ea6b0
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   verify:
@@ -88,10 +88,10 @@ jobs:
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/stable-clock-probe" --live > "$RUNNER_TEMP/stable-clock-live.log" 2>&1 || {
-            grep -E '^(PASS:|FAIL:|LIMIT:|LIVE_INCONCLUSIVE:)' "$RUNNER_TEMP/stable-clock-live.log" | tail -n 20 || true
+            grep -E '^(PASS:|FAIL:|LIMIT:|LIVE_INCONCLUSIVE:|LIVE_METRIC:|LIVE_LIMITATION:)' "$RUNNER_TEMP/stable-clock-live.log" | tail -n 20 || true
             echo "::error::Live output gate failed"; exit 1;
           }
-          grep -E '^(PASS:|LIMIT:|LIVE_INCONCLUSIVE:)' "$RUNNER_TEMP/stable-clock-live.log"
+          grep -E '^(PASS:|LIMIT:|LIVE_INCONCLUSIVE:|LIVE_METRIC:|LIVE_LIMITATION:)' "$RUNNER_TEMP/stable-clock-live.log"
       - name: Remove private runner files
         if: always()
         run: rm -rf source "$RUNNER_TEMP/stable-clock-"*
