@@ -1,0 +1,61 @@
+name: Native Metal presentation (private source)
+on:
+  push:
+    branches: [test/native-metal-presentation]
+    paths: ['.github/workflows/native-metal-presentation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-metal-private-probe
+  cancel-in-progress: true
+env:
+  SOURCE_REPO: w3b-code/anixart
+  SOURCE_REF: e2f417aed25b5e7783f2a54efa4838363c46391f
+  DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+jobs:
+  verify:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-26-intel
+    timeout-minutes: 12
+    steps:
+      - name: Confirm free runner and private source
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | grep -Fx 'Xcode 26.2'
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+      - name: Checkout pinned private candidate
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Verify pinned source
+        working-directory: source
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+      - name: Compile real Metal renderer and generated-frame fixture
+        working-directory: source
+        run: |
+          set -euo pipefail
+          swiftc -parse-as-library Sources/App/NativeMetalPresenter.swift tools/stable-clock/CheckMetalPresentation.swift -o "$RUNNER_TEMP/native-metal-probe" > "$RUNNER_TEMP/native-metal-compile.log" 2>&1 || {
+            grep -E '(NativeMetalPresenter.swift|CheckMetalPresentation.swift):[[:digit:]]+:[[:digit:]]+: error:' "$RUNNER_TEMP/native-metal-compile.log" | cut -c1-220 || true
+            echo "::error::Actual Metal renderer compile failed"; exit 1;
+          }
+      - name: Actual Metal drawable, color range, orientation, frame identity and timing
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/native-metal-probe" > "$RUNNER_TEMP/native-metal-runtime.log" 2>&1 || {
+            grep -E '^(PASS:|FAIL:|METRIC:|LIMIT:)' "$RUNNER_TEMP/native-metal-runtime.log" | tail -n 25 || true
+            echo "::error::Actual drawable gate failed"; exit 1;
+          }
+          grep -E '^(PASS:|METRIC:|LIMIT:)' "$RUNNER_TEMP/native-metal-runtime.log"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf source "$RUNNER_TEMP/native-metal-"*
