@@ -1,0 +1,67 @@
+name: Native TS deterministic and independent generated fixture gate
+on:
+  push:
+    branches: [test/native-ts-demux]
+    paths: ['.github/workflows/native-ts-demux.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-ts-demux
+  cancel-in-progress: true
+env:
+  SOURCE_REPO: w3b-code/anixart
+  SOURCE_REF: cec5a31b5fd2f0f92fce32b7f28eb12f8b441171
+jobs:
+  verify:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Confirm private source
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+      - name: Checkout pinned private candidate
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Compile strict Swift parser and tests
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+          swift --version
+          swiftc -O Sources/Core/NativeTSDemuxer.swift tools/stable-clock/CheckNativeTSDemux.swift -o "$RUNNER_TEMP/native-ts-check" > "$RUNNER_TEMP/native-ts-compile.log" 2>&1 || {
+            grep -E '^.*:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/native-ts-compile.log" | sed -E 's#^.*(NativeTSDemuxer.swift|CheckNativeTSDemux.swift)#\1#' | cut -c1-220 || true
+            exit 1
+          }
+      - name: Generate clear segmented H264 AAC fixture
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/native-ts-data"
+          cd "$RUNNER_TEMP/native-ts-data"
+          if ! command -v ffmpeg >/dev/null; then sudo apt-get -qq update && sudo apt-get -qq install ffmpeg; fi
+          ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x180:rate=24 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 10 -c:v libx264 -pix_fmt yuv420p -g 48 -keyint_min 48 -sc_threshold 0 -bf 2 -x264-params 'repeat-headers=1:aud=1:colorprim=bt709:transfer=bt709:colormatrix=bt709' -c:a aac -ac 2 -b:a 128k -f hls -hls_time 2 -hls_playlist_type vod -hls_flags independent_segments -hls_segment_filename 'part%02d.ts' fixture.m3u8
+          cat part*.ts > joined.ts
+          test "$(find . -name 'part*.ts' | wc -l)" -ge 5
+      - name: Verify deterministic transport and compare independent packet hashes
+        working-directory: source
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          "$RUNNER_TEMP/native-ts-check" "$RUNNER_TEMP"/native-ts-data/part*.ts > "$RUNNER_TEMP/native-ts-result.txt" 2>/dev/null || {
+            grep -E '^(PASS:|FAIL:)' "$RUNNER_TEMP/native-ts-result.txt" | tail -n 8 || true
+            exit 1
+          }
+          python3 tools/stable-clock/check_ts_oracle.py "$RUNNER_TEMP/native-ts-data/joined.ts" "$RUNNER_TEMP/native-ts-result.txt"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf source "$RUNNER_TEMP/native-ts-"*
