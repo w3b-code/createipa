@@ -1,0 +1,57 @@
+name: Native HLS decoder gate (private source)
+on:
+  push:
+    branches: [test/native-online-hls]
+    paths: ['.github/workflows/native-online-hls.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-online-hls
+  cancel-in-progress: true
+env:
+  SOURCE_REPO: w3b-code/anixart
+  SOURCE_REF: 51e0088130917d8d186fa2cc598a4cd2e4485f65
+  DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+jobs:
+  verify:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - name: Confirm free runner and private source
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | grep -Fx 'Xcode 16.4'
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+      - name: Checkout pinned private prototype
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Verify pinned source
+        working-directory: source
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+      - name: Typecheck actual native HLS backend
+        working-directory: source
+        run: |
+          set -euo pipefail
+          swiftc -typecheck -parse-as-library -I tools/stable-clock Sources/Core/AVCColorMetadata.swift Sources/Core/NativeTSDemuxer.swift Sources/Core/NativeHLSNetwork.swift Sources/App/NativeDecodedInput.swift Sources/App/NativeHLSCodec.swift Sources/App/NativeHLSInput.swift Sources/App/NativeSampleEpisode.swift Sources/App/NativeMetalPresenter.swift > "$RUNNER_TEMP/native-hls-compile.log" 2>&1 || {
+            grep -E '(Native[^/]+.swift|AVCColorMetadata.swift):[[:digit:]]+:[[:digit:]]+: error:' "$RUNNER_TEMP/native-hls-compile.log" | cut -c1-240 || true
+            echo "::error::Actual native HLS backend typecheck failed"; exit 1;
+          }
+          echo "PASS: native HLS backend typecheck"
+          python3 tools/generate_project.py >/dev/null
+          git diff --exit-code -- AnixartIOS.xcodeproj/project.pbxproj >/dev/null || { echo "::error::Generated bare project differs"; exit 1; }
+          echo "PASS: generated project reproduced"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf source "$RUNNER_TEMP/native-hls-"*
