@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 4e7542b1ba0e468f765eb575b544869b51524f8e
+  SOURCE_REF: 46664c0b839aea12b11777f1eaf212ecde3d37bd
   DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
 jobs:
   verify:
@@ -65,7 +65,7 @@ jobs:
         run: |
           set -euo pipefail
           clang -std=c11 -O2 -Wall -Wextra -Werror -c tools/stable-clock/stable_clock.c -o "$RUNNER_TEMP/native-hls-clock.o" > "$RUNNER_TEMP/native-hls-c.log" 2>&1
-          swiftc -parse-as-library -I tools/stable-clock Sources/Core/AVCColorMetadata.swift Sources/Core/NativeTSDemuxer.swift Sources/Core/NativeHLSNetwork.swift Sources/App/NativeDecodedInput.swift Sources/App/NativeHLSCodec.swift Sources/App/NativeHLSInput.swift Sources/App/NativeSampleEpisode.swift Sources/App/NativeMetalPresenter.swift tools/stable-clock/CheckNativeHLSMetalLive.swift "$RUNNER_TEMP/native-hls-clock.o" -o "$RUNNER_TEMP/native-hls-test" > "$RUNNER_TEMP/native-hls-link.log" 2>&1 || {
+          swiftc -g -parse-as-library -I tools/stable-clock Sources/Core/AVCColorMetadata.swift Sources/Core/NativeTSDemuxer.swift Sources/Core/NativeHLSNetwork.swift Sources/App/NativeDecodedInput.swift Sources/App/NativeHLSCodec.swift Sources/App/NativeHLSInput.swift Sources/App/NativeSampleEpisode.swift Sources/App/NativeMetalPresenter.swift tools/stable-clock/CheckNativeHLSMetalLive.swift "$RUNNER_TEMP/native-hls-clock.o" -o "$RUNNER_TEMP/native-hls-test" > "$RUNNER_TEMP/native-hls-link.log" 2>&1 || {
             grep -E '(Native[^/]+.swift|AVCColorMetadata.swift):[[:digit:]]+:[[:digit:]]+: error:' "$RUNNER_TEMP/native-hls-link.log" | cut -c1-240 || true
             echo "::error::Actual native HLS test compile/link failed"; exit 1;
           }
@@ -81,6 +81,45 @@ jobs:
           status=0
           "$RUNNER_TEMP/native-hls-test" "http://127.0.0.1:18743" "$PWD/fixture/NativeHLSFixture" > "$RUNNER_TEMP/native-hls-metal.log" 2>&1 || status=$?
           grep -E '^(PASS:|FAIL:|METRIC:)' "$RUNNER_TEMP/native-hls-metal.log" || true
+          if test "$status" = 139 || test "$status" = 134; then
+            echo "METRIC: strict host process signal status=$status"
+            sleep 2
+            python3 - <<'PY'
+          import json,pathlib,time,re
+          folder=pathlib.Path.home()/"Library/Logs/DiagnosticReports"
+          paths=sorted(folder.glob("native-hls-test*.ips"),key=lambda p:p.stat().st_mtime,reverse=True)
+          for path in paths[:1]:
+              if time.time()-path.stat().st_mtime>120: continue
+              try:
+                  doc=json.loads(path.read_text().split("\n",1)[1])
+                  index=doc.get("faultingThread")
+                  if not isinstance(index,int): continue
+                  images=doc.get("usedImages",[])
+                  for frame in doc["threads"][index]["frames"][:20]:
+                      image=images[frame.get("imageIndex",0)].get("name","unknown")
+                      symbol=frame.get("symbol","unknown")
+                      if "/" in symbol: symbol=symbol.split(" at ",1)[0].split("/")[-1]
+                      symbol=re.sub(r"[^a-zA-Z0-9 _.$:<>(),+\-&!?\[\]~]", "?", symbol)[:180]
+                      print("CRASH_FRAME:",image,symbol)
+              except Exception: print("METRIC: crash report unavailable")
+          PY
+            # One instrumented run to identify a missing crash report. It
+            # may affect timing and is never substituted for normal PASS.
+            xcrun lldb --batch -o run -k 'thread backtrace' -- "$RUNNER_TEMP/native-hls-test" "http://127.0.0.1:18743" "$PWD/fixture/NativeHLSFixture" > "$RUNNER_TEMP/native-hls-lldb.log" 2>&1 || true
+            python3 - <<'PY'
+          import pathlib,os,re
+          path=pathlib.Path(os.environ["RUNNER_TEMP"])/"native-hls-lldb.log"
+          count=0
+          for line in path.read_text(errors="replace").splitlines():
+              if line.startswith(("METRIC: stage=","FAIL: strict actual native HLS")): print(line[:200])
+              if "stop reason = " in line: print("CRASH_REASON:",line.split("stop reason = ",1)[1].split(",")[0][:100])
+              m=re.search(r"frame #(\d+): .*? ([A-Za-z0-9_.-]+)\`(.+)",line)
+              if m and count<20:
+                  symbol=m.group(3).split(" at ",1)[0].split(" + ",1)[0]
+                  if "/" in symbol: symbol=symbol.split("/")[-1]
+                  print("CRASH_FRAME:",m.group(2),re.sub(r"[^a-zA-Z0-9 _.$:<>(),+\-&!?\[\]~]", "?",symbol)[:180]);count+=1
+          PY
+          fi
           test "$status" = 0
       - name: Remove private runner files
         if: always()
