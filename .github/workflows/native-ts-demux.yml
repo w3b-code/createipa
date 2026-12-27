@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 5b6879836b106278988f3709e0d3260c90e77321
+  SOURCE_REF: 34007f56cddf027618244dfa8e8016607d845891
 jobs:
   verify:
     if: ${{ github.event.repository.private == false }}
