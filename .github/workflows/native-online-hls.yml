@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 0f81e9a3afc945996c4bd7e48c3154ea2f939067
+  SOURCE_REF: e744cdb51715269fa7c0ec37835badc853d8fd92
   DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
 jobs:
   verify:
@@ -81,10 +81,11 @@ jobs:
           failure=0
           for rate in 44100 48000; do
             echo "Synthetic source sample rate: $rate"
-            "$RUNNER_TEMP/native-hls-test" "http://127.0.0.1:18743/$rate/index.m3u8" "$PWD/fixture/NativeHLSFixture/$rate" > "$RUNNER_TEMP/native-hls-$rate.log" 2>&1 || failure=1
+            "$RUNNER_TEMP/native-hls-test" "http://127.0.0.1:18743/$rate/index.m3u8" "$PWD/fixture/NativeHLSFixture/$rate" --live-mixer > "$RUNNER_TEMP/native-hls-$rate.log" 2>&1 || failure=1
             grep -E '^(PASS:|FAIL:|METRIC:)' "$RUNNER_TEMP/native-hls-$rate.log" || true
           done
           test "$failure" = 0
+          grep -q "^PASS: decoded HLS actual host mixer" "$RUNNER_TEMP/native-hls-44100.log" "$RUNNER_TEMP/native-hls-48000.log"
       - name: Remove private runner files
         if: always()
         run: rm -rf source fixture "$RUNNER_TEMP/native-hls-"*
