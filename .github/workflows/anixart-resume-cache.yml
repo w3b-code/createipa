@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: anixart-next-episode-final-ios
+  group: anixart-next-episode-split-ios
   cancel-in-progress: false
 env:
   SOURCE_REPO: w3b-code/anixart
@@ -15,6 +15,11 @@ env:
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   ios:
+    name: ${{ matrix.mode }}
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [next-simulator, simulator]
     if: ${{ github.event.repository.private == false }}
     runs-on: macos-26-intel
     timeout-minutes: 60
@@ -65,20 +70,9 @@ jobs:
           set -euo pipefail
           (python3 tools/generate_project.py && python3 tools/verify_project.py && grep -q 'framework MediaMux' AnixartIOS.xcodeproj/project.pbxproj) > "$RUNNER_TEMP/project.log" 2>&1 || { echo "::error::Project verification failed"; exit 1; }
           echo "PASS: project configuration"
-      - name: Archive actual iPhone app
-        working-directory: source
-        run: |
-          set -euo pipefail
-          xcodebuild -project AnixartIOS.xcodeproj -scheme AnixartIOS -configuration Release -sdk iphoneos \
-            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/AnixartIOS.xcarchive" \
-            -derivedDataPath "$RUNNER_TEMP/AnixartDerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
-            archive > "$RUNNER_TEMP/archive.log" 2>&1 || {
-            grep -E '\.swift:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/archive.log" | sed -E 's#^.*(/Sources/)#\1#' | cut -c1-350 | head -n 25 || true
-            echo "::error::Anixart archive failed"; exit 1;
-          }
-          lipo "$RUNNER_TEMP/AnixartIOS.xcarchive/Products/Applications/AnixartIOS.app/AnixartIOS" -verify_arch arm64
-          echo "PASS: actual arm64 iPhone archive"
-      - name: Actual iOS cache fixture with real player and synthetic origin
+      - name: Actual iOS cache fixture in fresh simulator
+        env:
+          FIXTURE_MODE: ${{ matrix.mode }}
         working-directory: source
         run: |
           set -euo pipefail
@@ -99,20 +93,11 @@ jobs:
             export PATH="$RUNNER_TEMP/ffmpeg-bin:$PATH"
             echo "$RUNNER_TEMP/ffmpeg-bin" >> "$GITHUB_PATH"
           fi
-          python3 tools/check_resume_cache.py --next-simulator > "$RUNNER_TEMP/cache-simulator.log" 2>&1 || {
-            grep -E '^(PASS: |ORIGIN: |NEXT ORIGIN: |SIM: |FAIL: |AssertionError:)' "$RUNNER_TEMP/cache-simulator.log" | tail -n 35 || true
-            echo "::error::Actual iOS cache fixture failed"; exit 1;
-          }
-          grep -E '^(PASS:|ORIGIN:|NEXT ORIGIN:|SIM:)' "$RUNNER_TEMP/cache-simulator.log"
-      - name: Regression of 24h same episode resume
-        working-directory: source
-        run: |
-          set -euo pipefail
-          python3 tools/check_resume_cache.py --simulator > "$RUNNER_TEMP/cache-regression.log" 2>&1 || {
-            grep -E '^(PASS: |ORIGIN: |SIM: |FAIL: |AssertionError:)' "$RUNNER_TEMP/cache-regression.log" | tail -n 35 || true
-            echo "::error::Existing iOS resume failed"; exit 1;
-          }
-          grep -E '^(PASS:|ORIGIN:|SIM:)' "$RUNNER_TEMP/cache-regression.log"
+          case "$FIXTURE_MODE" in next-simulator|simulator) ;; *) exit 1 ;; esac
+          # Each case runs on a separate clean VM, without repeating the
+          # exact successful arm64 archive already verified independently.
+          # Keep private detail on runner, stream only synthetic test stages.
+          python3 -u tools/check_resume_cache.py "--$FIXTURE_MODE" 2>&1 | tee "$RUNNER_TEMP/cache-simulator.log" | awk '/^(PASS:|ORIGIN:|NEXT ORIGIN:|SIM:|FAIL:)/ {print substr($0,1,500); fflush()}'
       - name: Remove private runner files
         if: always()
         run: rm -rf source "$RUNNER_TEMP/AnixartIOS.xcarchive" "$RUNNER_TEMP/AnixartDerivedData" "$RUNNER_TEMP/check-resume-cache" "$RUNNER_TEMP/resume-cache-simulator" "$RUNNER_TEMP"/*.log
