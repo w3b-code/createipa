@@ -1,19 +1,65 @@
-name: Validate HLS cache (private source)
+name: Validate next episode prefetch (private source)
 on:
   push:
-    branches: [test/anixart-resume-cache]
+    branches: [test/anixart-next-episode]
     paths: ['.github/workflows/anixart-resume-cache.yml']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: anixart-resume-cache
+  group: anixart-next-episode
   cancel-in-progress: false
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: c62098330a412b91f8ead44a05f68c3a1f352e4c
+  SOURCE_REF: c7fc9fa70ab0b48272c755a28cb8f476012303c1
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
+  host:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - name: Confirm free runner and private destination
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | grep -Fx 'Xcode 26.2'
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = '26.2'
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+      - name: Checkout exact private candidate
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify pinned source
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+          test "$(git rev-parse HEAD^)" = 2ab74443d093d164822e139505eccc695e62a088
+          echo "PASS: pinned source and base"
+      - name: Run Core regression suite
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python3 -c 'import os,subprocess,sys,signal; f=open(os.environ["RUNNER_TEMP"]+"/core.log","w"); p=subprocess.Popen(["swift","test"],stdout=f,stderr=subprocess.STDOUT,start_new_session=True); exec("try: sys.exit(p.wait(timeout=600))\nexcept subprocess.TimeoutExpired:\n os.killpg(p.pid,signal.SIGKILL); print(\"CORE_TIMEOUT: 600s\"); sys.exit(124)")' || {
+            grep -E '\.swift:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/core.log" | sed -E 's#^.*(/Sources/|/Tests/|/tools/)#\1#' | cut -c1-350 | head -n 25 || true
+            grep -E '^Test Case |^Test Suite |Executed [0-9]+ tests, with [0-9]+ failures' "$RUNNER_TEMP/core.log" | tail -n 15 || true
+            echo "::error::Core tests failed"; exit 1;
+          }
+          grep -E '^Test Case .*testNext.*passed|Executed [0-9]+ tests, with 0 failures' "$RUNNER_TEMP/core.log" | tail -n 15 || true
+          echo "PASS: Core regression suite"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf source "$RUNNER_TEMP"/*.log
   ios:
     if: ${{ github.event.repository.private == false }}
     runs-on: macos-26-intel
@@ -44,9 +90,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_REF"
-          test "$(git rev-parse HEAD^)" = 9451e419058998a7946a0b4ce236a452567b17f7
-          test "$(git diff --name-only HEAD^ HEAD)" = tools/check_resume_cache.py
-          echo "PASS: production source unchanged from successful 164-test/host/iPhone archive gate"
+          test "$(git rev-parse HEAD^)" = 2ab74443d093d164822e139505eccc695e62a088
+          echo "PASS: pinned source and base"
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -66,6 +111,19 @@ jobs:
           set -euo pipefail
           (python3 tools/generate_project.py && python3 tools/verify_project.py && grep -q 'framework MediaMux' AnixartIOS.xcodeproj/project.pbxproj) > "$RUNNER_TEMP/project.log" 2>&1 || { echo "::error::Project verification failed"; exit 1; }
           echo "PASS: project configuration"
+      - name: Archive actual iPhone app
+        working-directory: source
+        run: |
+          set -euo pipefail
+          xcodebuild -project AnixartIOS.xcodeproj -scheme AnixartIOS -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/AnixartIOS.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/AnixartDerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            archive > "$RUNNER_TEMP/archive.log" 2>&1 || {
+            grep -E '\.swift:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/archive.log" | sed -E 's#^.*(/Sources/)#\1#' | cut -c1-350 | head -n 25 || true
+            echo "::error::Anixart archive failed"; exit 1;
+          }
+          lipo "$RUNNER_TEMP/AnixartIOS.xcarchive/Products/Applications/AnixartIOS.app/AnixartIOS" -verify_arch arm64
+          echo "PASS: actual arm64 iPhone archive"
       - name: Actual iOS cache fixture with real player and synthetic origin
         working-directory: source
         run: |
@@ -87,11 +145,11 @@ jobs:
             export PATH="$RUNNER_TEMP/ffmpeg-bin:$PATH"
             echo "$RUNNER_TEMP/ffmpeg-bin" >> "$GITHUB_PATH"
           fi
-          python3 tools/check_resume_cache.py --simulator > "$RUNNER_TEMP/cache-simulator.log" 2>&1 || {
-            grep -E '^(PASS: |ORIGIN: |SIM: |FAIL: |AssertionError:)' "$RUNNER_TEMP/cache-simulator.log" | head -n 25 || true
+          python3 tools/check_resume_cache.py --next-simulator > "$RUNNER_TEMP/cache-simulator.log" 2>&1 || {
+            grep -E '^(PASS: |ORIGIN: |NEXT ORIGIN: |SIM: |FAIL: |AssertionError:)' "$RUNNER_TEMP/cache-simulator.log" | tail -n 35 || true
             echo "::error::Actual iOS cache fixture failed"; exit 1;
           }
-          grep -E '^(PASS:|ORIGIN:|SIM:)' "$RUNNER_TEMP/cache-simulator.log"
+          grep -E '^(PASS:|ORIGIN:|NEXT ORIGIN:|SIM:)' "$RUNNER_TEMP/cache-simulator.log"
       - name: Remove private runner files
         if: always()
         run: rm -rf source "$RUNNER_TEMP/AnixartIOS.xcarchive" "$RUNNER_TEMP/AnixartDerivedData" "$RUNNER_TEMP/check-resume-cache" "$RUNNER_TEMP/resume-cache-simulator" "$RUNNER_TEMP"/*.log
