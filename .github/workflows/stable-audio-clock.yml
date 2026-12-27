@@ -120,7 +120,8 @@ jobs:
             export PATH="$RUNNER_TEMP/stable-clock-ffmpeg-bin:$PATH"
             echo "$RUNNER_TEMP/stable-clock-ffmpeg-bin" >> "$GITHUB_PATH"
           fi
-          export AUDIO_RATE="$(swift -e 'import AVFoundation; print(Int(AVAudioEngine().outputNode.outputFormat(forBus:0).sampleRate))')"
+          export AUDIO_RATE="$(sed -nE 's/.*sample_rate=(44100|48000)$/\1/p' "$RUNNER_TEMP/stable-clock-live.log" | head -n 1)"
+          test "$AUDIO_RATE" = 44100 || test "$AUDIO_RATE" = 48000
           python3 - <<'PY'
           import os,subprocess
           rate=int(os.environ["AUDIO_RATE"])
