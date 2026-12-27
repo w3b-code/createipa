@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 46664c0b839aea12b11777f1eaf212ecde3d37bd
+  SOURCE_REF: 75ca28b671baf7cc0cfcc33795ceb420680ae674
   DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
 jobs:
   verify:
@@ -102,22 +102,6 @@ jobs:
                       symbol=re.sub(r"[^a-zA-Z0-9 _.$:<>(),+\-&!?\[\]~]", "?", symbol)[:180]
                       print("CRASH_FRAME:",image,symbol)
               except Exception: print("METRIC: crash report unavailable")
-          PY
-            # One instrumented run to identify a missing crash report. It
-            # may affect timing and is never substituted for normal PASS.
-            xcrun lldb --batch -o run -k 'thread backtrace' -- "$RUNNER_TEMP/native-hls-test" "http://127.0.0.1:18743" "$PWD/fixture/NativeHLSFixture" > "$RUNNER_TEMP/native-hls-lldb.log" 2>&1 || true
-            python3 - <<'PY'
-          import pathlib,os,re
-          path=pathlib.Path(os.environ["RUNNER_TEMP"])/"native-hls-lldb.log"
-          count=0
-          for line in path.read_text(errors="replace").splitlines():
-              if line.startswith(("METRIC: stage=","FAIL: strict actual native HLS")): print(line[:200])
-              if "stop reason = " in line: print("CRASH_REASON:",line.split("stop reason = ",1)[1].split(",")[0][:100])
-              m=re.search(r"frame #(\d+): .*? ([A-Za-z0-9_.-]+)\`(.+)",line)
-              if m and count<20:
-                  symbol=m.group(3).split(" at ",1)[0].split(" + ",1)[0]
-                  if "/" in symbol: symbol=symbol.split("/")[-1]
-                  print("CRASH_FRAME:",m.group(2),re.sub(r"[^a-zA-Z0-9 _.$:<>(),+\-&!?\[\]~]", "?",symbol)[:180]);count+=1
           PY
           fi
           test "$status" = 0
