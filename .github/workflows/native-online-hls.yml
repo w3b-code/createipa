@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 51e0088130917d8d186fa2cc598a4cd2e4485f65
+  SOURCE_REF: 8b22055a463cb3615c91340b8b3df53bb2e7bd8d
   DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
 jobs:
   verify:
@@ -52,6 +52,39 @@ jobs:
           python3 tools/generate_project.py >/dev/null
           git diff --exit-code -- AnixartIOS.xcodeproj/project.pbxproj >/dev/null || { echo "::error::Generated bare project differs"; exit 1; }
           echo "PASS: generated project reproduced"
+      - name: Checkout known synthetic fixture only
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ef186e9b85fb0676c645f9d27b75b7263c3dde1e
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: fixture
+          persist-credentials: false
+      - name: Build native HLS decode and shared PCM gate
+        working-directory: source
+        run: |
+          set -euo pipefail
+          clang -std=c11 -O2 -Wall -Wextra -Werror -c tools/stable-clock/stable_clock.c -o "$RUNNER_TEMP/native-hls-clock.o" > "$RUNNER_TEMP/native-hls-c.log" 2>&1
+          swiftc -parse-as-library -I tools/stable-clock Sources/Core/AVCColorMetadata.swift Sources/Core/NativeTSDemuxer.swift Sources/Core/NativeHLSNetwork.swift Sources/App/NativeDecodedInput.swift Sources/App/NativeHLSCodec.swift Sources/App/NativeHLSInput.swift Sources/App/NativeSampleEpisode.swift Sources/App/NativeMetalPresenter.swift tools/stable-clock/CheckNativeHLSDecode.swift "$RUNNER_TEMP/native-hls-clock.o" -o "$RUNNER_TEMP/native-hls-test" > "$RUNNER_TEMP/native-hls-link.log" 2>&1 || {
+            grep -E '(Native[^/]+.swift|AVCColorMetadata.swift):[[:digit:]]+:[[:digit:]]+: error:' "$RUNNER_TEMP/native-hls-link.log" | cut -c1-240 || true
+            echo "::error::Actual native HLS test compile/link failed"; exit 1;
+          }
+          echo "PASS: actual AAC VideoToolbox decode gate compiled"
+      - name: Actual generated multi-segment HLS decode, PCM, rate and seek
+        run: |
+          set -euo pipefail
+          test "$(git -C fixture rev-parse HEAD)" = ef186e9b85fb0676c645f9d27b75b7263c3dde1e
+          python3 -m http.server 18743 --bind 127.0.0.1 --directory fixture/NativeHLSFixture > "$RUNNER_TEMP/native-hls-http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for i in {1..20}; do curl -fsS http://127.0.0.1:18743/48000/index.m3u8 >/dev/null 2>&1 && break; sleep 0.1; done
+          failure=0
+          for rate in 44100 48000; do
+            echo "Synthetic source sample rate: $rate"
+            "$RUNNER_TEMP/native-hls-test" "http://127.0.0.1:18743/$rate/index.m3u8" "$PWD/fixture/NativeHLSFixture/$rate" > "$RUNNER_TEMP/native-hls-$rate.log" 2>&1 || failure=1
+            grep -E '^(PASS:|FAIL:|METRIC:)' "$RUNNER_TEMP/native-hls-$rate.log" || true
+          done
+          test "$failure" = 0
       - name: Remove private runner files
         if: always()
-        run: rm -rf source "$RUNNER_TEMP/native-hls-"*
+        run: rm -rf source fixture "$RUNNER_TEMP/native-hls-"*
