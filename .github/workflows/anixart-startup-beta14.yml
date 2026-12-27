@@ -8,7 +8,7 @@ permissions:
   contents: read
 concurrency:
   group: anixart-startup-beta14
-  cancel-in-progress: false
+  cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
   SOURCE_REF: 90168106f12fc8d44cfa3e6f536958e0a914111e
@@ -51,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           node --version
-          node --test web/tests/*.test.mjs > "$RUNNER_TEMP/web.log" 2>&1 || { echo "::error::Web tests failed"; exit 1; }
+          node --test web/tests/*.test.mjs > "$RUNNER_TEMP/web.log" 2>&1 || { grep -E '(tests|pass|fail) [0-9]+$' "$RUNNER_TEMP/web.log" | tail -n 3 || true; echo "::error::Web tests failed"; exit 1; }
           grep -E '(tests|pass|fail) [0-9]+$' "$RUNNER_TEMP/web.log" | tail -n 3 || true
       - name: Core tests and stable source clock
         working-directory: source
@@ -71,6 +71,7 @@ jobs:
           then
             grep -E '\.swift:[0-9]+:[0-9]+: error:' "$RUNNER_TEMP/native-core.log" | sed -E 's#^.*(/Sources/|/Tests/|/tools/)#\1#' | cut -c1-240 | head -n 25 || true
             grep -E 'Executed [0-9]+ tests, with [0-9]+ failures' "$RUNNER_TEMP/native-core.log" | tail -n 5 || true
+            grep -Eo "Test Case '[^']+' failed" "$RUNNER_TEMP/native-core.log" | head -n 15 || true
             echo "::error::Core tests failed"; exit 1
           fi
           grep -E 'Executed [0-9]+ tests, with 0 failures' "$RUNNER_TEMP/native-core.log" | tail -n 5
@@ -128,7 +129,7 @@ jobs:
           import os,re,pathlib
           p=pathlib.Path(os.environ["NATIVE_GATE_LOG"])
           for line in p.read_text(errors="replace").splitlines():
-              m=re.search(r"(AVCColorMetadata.swift|NativeSampleEpisode.swift|NativeMetalPresenter.swift|NativeHLS[^/]*.swift|NativeDecodedInput.swift|NativeTSDemuxer.swift|PlaybackEngine.swift|PlayerScreen.swift|ViewingStore.swift|EpisodeDownloads.swift|AnixartApp.swift|ReleaseDetailView.swift):(\d+):\d+: error: (.+)",line)
+              m=re.search(r"([A-Za-z0-9_]+[.]swift|NativeSampleEpisode.swift|NativeMetalPresenter.swift|NativeHLS[^/]*.swift|NativeDecodedInput.swift|NativeTSDemuxer.swift|PlaybackEngine.swift|PlayerScreen.swift|ViewingStore.swift|EpisodeDownloads.swift|AnixartApp.swift|ReleaseDetailView.swift):(\d+):\d+: error: (.+)",line)
               if m:
                   print(m.group(1)+":"+m.group(2)+": "+re.sub(r"https?://\S+","[URL]",m.group(3))[:180])
           PY
@@ -209,7 +210,7 @@ jobs:
           import os,re,pathlib
           p=pathlib.Path(os.environ["NATIVE_GATE_LOG"])
           for line in p.read_text(errors="replace").splitlines():
-              m=re.search(r"(AVCColorMetadata.swift|NativeSampleEpisode.swift|NativeMetalPresenter.swift|NativeHLS[^/]*.swift|NativeDecodedInput.swift|NativeTSDemuxer.swift|PlaybackEngine.swift|PlayerScreen.swift|ViewingStore.swift|EpisodeDownloads.swift|AnixartApp.swift|ReleaseDetailView.swift):(\d+):\d+: error: (.+)",line)
+              m=re.search(r"([A-Za-z0-9_]+[.]swift|NativeSampleEpisode.swift|NativeMetalPresenter.swift|NativeHLS[^/]*.swift|NativeDecodedInput.swift|NativeTSDemuxer.swift|PlaybackEngine.swift|PlayerScreen.swift|ViewingStore.swift|EpisodeDownloads.swift|AnixartApp.swift|ReleaseDetailView.swift):(\d+):\d+: error: (.+)",line)
               if m:
                   print(m.group(1)+":"+m.group(2)+": "+re.sub(r"https?://\S+","[URL]",m.group(3))[:180])
           PY
