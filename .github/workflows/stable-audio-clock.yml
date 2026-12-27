@@ -8,10 +8,10 @@ permissions:
   contents: read
 concurrency:
   group: stable-audio-clock-prototype
-  cancel-in-progress: false
+  cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 62090591a7438cf398402d5db00a8b7ce0d96e5b
+  SOURCE_REF: faa264800ebf9e69e12da2b505487edba3324bef
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   verify:
@@ -103,7 +103,23 @@ jobs:
       - name: Generate long synthetic H264 AAC local fixture
         run: |
           set -euo pipefail
-          command -v ffmpeg >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg > "$RUNNER_TEMP/stable-clock-brew.log" 2>&1
+          if ! command -v ffmpeg >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/stable-clock-ffmpeg-bin" "$RUNNER_TEMP/stable-clock-wheel"
+            printf '%s\n' 'imageio-ffmpeg==0.8.2 --hash=sha256:f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5' > "$RUNNER_TEMP/stable-clock-req.txt"
+            python3 -m pip --disable-pip-version-check download --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes --timeout 20 --retries 2 --dest "$RUNNER_TEMP/stable-clock-wheel" -r "$RUNNER_TEMP/stable-clock-req.txt" > "$RUNNER_TEMP/stable-clock-ffmpeg.log" 2>&1
+            python3 - <<'PY'
+          import hashlib, os, pathlib, zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          wheels=list((root/"stable-clock-wheel").glob("*.whl")); assert len(wheels)==1
+          assert hashlib.sha256(wheels[0].read_bytes()).hexdigest()=="f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5"
+          with zipfile.ZipFile(wheels[0]) as z:
+              members=[n for n in z.namelist() if n.startswith("imageio_ffmpeg/binaries/ffmpeg") and not n.endswith("/")]
+              assert len(members)==1
+              out=root/"stable-clock-ffmpeg-bin/ffmpeg"; out.write_bytes(z.read(members[0]));out.chmod(0o755)
+          PY
+            export PATH="$RUNNER_TEMP/stable-clock-ffmpeg-bin:$PATH"
+            echo "$RUNNER_TEMP/stable-clock-ffmpeg-bin" >> "$GITHUB_PATH"
+          fi
           export AUDIO_RATE="$(swift -e 'import AVFoundation; print(Int(AVAudioEngine().outputNode.outputFormat(forBus:0).sampleRate))')"
           python3 - <<'PY'
           import os,subprocess
