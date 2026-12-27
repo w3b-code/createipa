@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 263ff2b34be84b80f04b17e3e0617e6512d14558
+  SOURCE_REF: 8786572e771dea37390f863f5780c7c618450306
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   verify:
@@ -144,7 +144,7 @@ jobs:
           assert rate in (44100,48000)
           path=os.environ["RUNNER_TEMP"]+"/stable-clock-fixture.mp4"
           vf=",".join(f"drawbox=x={i%4*16}:y={i//4*16}:w=16:h=16:color=white:t=fill:enable='bitand(n,{1<<i})'" for i in range(16))
-          subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","color=c=black:s=64x64:r=24","-f","lavfi","-i",f"sine=frequency=440:sample_rate={rate}","-vf",vf,"-af","volume=4","-t","205","-c:v","libx264","-preset","ultrafast","-profile:v","baseline","-pix_fmt","yuv420p","-colorspace","bt709","-color_primaries","bt709","-color_trc","bt709","-color_range","tv","-c:a","aac","-ac","2","-movflags","+faststart",path],check=True)
+          subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","color=c=black:s=64x64:r=24","-f","lavfi","-i",f"sine=frequency=440:sample_rate={rate}","-vf",vf,"-af","volume=4","-t","205","-c:v","libx264","-preset","ultrafast","-profile:v","baseline","-pix_fmt","yuv420p","-colorspace","bt709","-color_primaries","bt709","-color_trc","bt709","-color_range","tv","-c:a","aac","-ac","2","-movflags","+faststart+write_colr",path],check=True)
           print("PASS: generated episode-length fixture at matching hardware rate",rate)
           PY
           ffmpeg -hide_banner -i "$RUNNER_TEMP/stable-clock-fixture.mp4" -t 10 -vn -af volumedetect -f null - 2>&1 | grep -E "mean_volume:|max_volume:" | sed -E "s/^.*(mean_volume:|max_volume:)/SOURCE PCM \1/"
