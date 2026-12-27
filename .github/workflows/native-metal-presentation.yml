@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: d444ef2a4547429a09163e8c76afa502a35f8e14
+  SOURCE_REF: c904bd0bc6d031ba1aa6d5c152fed5c92347b106
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   verify:
@@ -92,6 +92,7 @@ jobs:
             echo "::error::Live output gate failed"; exit 1;
           }
           grep -E '^(PASS:|LIMIT:|LIVE_INCONCLUSIVE:|LIVE_METRIC:|LIVE_LIMITATION:)' "$RUNNER_TEMP/stable-clock-live.log"
+          grep -q '^PASS: actual host live AVAudioEngine output tap' "$RUNNER_TEMP/stable-clock-live.log"
       - name: Direct Metal presented drawable color and timing gate
         if: always()
         working-directory: source
@@ -106,6 +107,7 @@ jobs:
             echo "::error::Actual Metal drawable gate failed"; exit 1;
           }
           grep -E '^(PASS:|METRIC:|LIMIT:)' "$RUNNER_TEMP/stable-clock-metal.log"
+          grep -q '^PASS: two bounded Metal drawable flights' "$RUNNER_TEMP/stable-clock-metal.log"
       - name: Strict bounded SPS and container color metadata invariants
         if: always()
         working-directory: source
@@ -166,13 +168,19 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
+          status=0
           for i in 1 2; do
-            "$RUNNER_TEMP/stable-clock-local" "$RUNNER_TEMP/stable-clock-fixture.mp4" > "$RUNNER_TEMP/stable-clock-local-$i.log" 2>&1 || {
-              grep -E '^(PASS:|FAIL:|LIMIT:|METRIC:)' "$RUNNER_TEMP/stable-clock-local-$i.log" | tail -n 25 || true
-              echo "::error::Actual local backend gate failed (trial $i)"; exit 1;
-            }
-            grep -E '^(PASS:|LIMIT:|METRIC:)' "$RUNNER_TEMP/stable-clock-local-$i.log"
+            if "$RUNNER_TEMP/stable-clock-local" "$RUNNER_TEMP/stable-clock-fixture.mp4" > "$RUNNER_TEMP/stable-clock-local-$i.log" 2>&1; then
+              grep -E '^(PASS:|LIMIT:|METRIC:)' "$RUNNER_TEMP/stable-clock-local-$i.log"
+              if ! grep -q '^PASS: episode-size actual local MP4' "$RUNNER_TEMP/stable-clock-local-$i.log" ||
+                 ! grep -q '^PASS: 180s explicit seek' "$RUNNER_TEMP/stable-clock-local-$i.log"; then status=1; fi
+            else
+              grep -E '^(PASS:|FAIL:|LIMIT:|METRIC:)' "$RUNNER_TEMP/stable-clock-local-$i.log" | tail -n 40 || true
+              echo "::error::Actual local backend gate failed (trial $i)"
+              status=1
+            fi
           done
+          exit "$status"
       - name: Remove private runner files
         if: always()
         run: rm -rf source "$RUNNER_TEMP/stable-clock-"*
