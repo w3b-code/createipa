@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: a018800973a02358af79c17260d9e4f20f1255ac
+  SOURCE_REF: d62066a7ab9422efedbde0d25e71062c5cb4aaed
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   verify:
