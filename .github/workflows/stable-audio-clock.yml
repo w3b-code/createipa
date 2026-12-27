@@ -1,0 +1,97 @@
+name: Stable audio output clock prototype (private source)
+on:
+  push:
+    branches: [test/stable-audio-clock]
+    paths: ['.github/workflows/stable-audio-clock.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: stable-audio-clock-prototype
+  cancel-in-progress: false
+env:
+  SOURCE_REPO: w3b-code/anixart
+  SOURCE_REF: 4cdf8cc669bf9813ab28750a3e8e680d64496024
+  DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+jobs:
+  verify:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - name: Confirm free runner and private source
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | grep -Fx 'Xcode 26.2'
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+      - name: Checkout pinned private prototype
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Verify pinned source
+        working-directory: source
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+      - name: Compile strict portable C PCM core
+        working-directory: source/tools/stable-clock
+        run: |
+          set -euo pipefail
+          clang -std=c11 -O2 -Wall -Wextra -Werror stable_clock.c test_stable_clock.c -lm -o "$RUNNER_TEMP/stable-clock-unit" > "$RUNNER_TEMP/stable-clock-c.log" 2>&1 || {
+            grep -E '^(stable_clock.c|test_stable_clock.c):[[:digit:]]+:[[:digit:]]+: error:' "$RUNNER_TEMP/stable-clock-c.log" | cut -c1-220 || true
+            echo "::error::C clock compilation failed"; exit 1;
+          }
+          clang -std=c11 -O2 -Wall -Wextra -Werror -c stable_clock.c -o "$RUNNER_TEMP/stable-clock.o" >> "$RUNNER_TEMP/stable-clock-c.log" 2>&1
+          echo "PASS: portable C render core compiled with warnings-as-errors"
+      - name: Deterministic generated PCM, pitch and source cursor invariants
+        working-directory: source/tools/stable-clock
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/stable-clock-unit" > "$RUNNER_TEMP/stable-clock-unit.log" 2>&1 || {
+            grep -E '^(PASS:|FAIL:|PITCH:)' "$RUNNER_TEMP/stable-clock-unit.log" | tail -n 40 || true
+            echo "::error::Deterministic PCM gate failed"; exit 1;
+          }
+          grep -E '^(PASS:|PITCH:)' "$RUNNER_TEMP/stable-clock-unit.log"
+      - name: Compile actual AppKit AVAudioEngine prototype
+        working-directory: source/tools/stable-clock
+        run: |
+          set -euo pipefail
+          swiftc -parse-as-library -I . StableClockProbe.swift "$RUNNER_TEMP/stable-clock.o" -o "$RUNNER_TEMP/stable-clock-probe" > "$RUNNER_TEMP/stable-clock-swift.log" 2>&1 || {
+            python3 - <<'PY'
+          import os,re,pathlib
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"stable-clock-swift.log"
+          for line in p.read_text(errors="replace").splitlines():
+              m=re.search(r"(StableClockProbe.swift):(\d+):\d+: error: (.+)",line)
+              if m: print(m.group(1)+":"+m.group(2)+": "+re.sub(r"https?://\S+","[URL]",m.group(3))[:180])
+          PY
+            echo "::error::AVAudioEngine probe compilation failed"; exit 1;
+          }
+          echo "PASS: actual AVAudioEngine source node and visible video scheduler compiled"
+      - name: Actual mixer output and displayed frame gate
+        working-directory: source/tools/stable-clock
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/stable-clock-probe" > "$RUNNER_TEMP/stable-clock-manual.log" 2>&1 || {
+            grep -E '^(PASS:|FAIL:|LIMIT:)' "$RUNNER_TEMP/stable-clock-manual.log" | tail -n 20 || true
+            echo "::error::Actual mixer/video frame gate failed"; exit 1;
+          }
+          grep -E '^(PASS:|LIMIT:)' "$RUNNER_TEMP/stable-clock-manual.log"
+      - name: Actual host audio output and post-mixer PTS capture
+        working-directory: source/tools/stable-clock
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/stable-clock-probe" --live > "$RUNNER_TEMP/stable-clock-live.log" 2>&1 || {
+            grep -E '^(PASS:|FAIL:|LIMIT:|LIVE_INCONCLUSIVE:)' "$RUNNER_TEMP/stable-clock-live.log" | tail -n 20 || true
+            echo "::error::Live output gate failed"; exit 1;
+          }
+          grep -E '^(PASS:|LIMIT:|LIVE_INCONCLUSIVE:)' "$RUNNER_TEMP/stable-clock-live.log"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf source "$RUNNER_TEMP/stable-clock-"*
