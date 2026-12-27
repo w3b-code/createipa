@@ -42,11 +42,16 @@ jobs:
       - name: Verify pinned source
         working-directory: source
         run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       - name: Check web history and playback
         working-directory: source
         run: |
           set -euo pipefail
-          node --experimental-default-type=module --test web/tests/*.test.mjs > "$RUNNER_TEMP/web.log" 2>&1 || { echo "::error::Web tests failed"; exit 1; }
+          node --version
+          node --test web/tests/*.test.mjs > "$RUNNER_TEMP/web.log" 2>&1 || { echo "::error::Web tests failed"; exit 1; }
           grep -E '(tests|pass|fail) [0-9]+$' "$RUNNER_TEMP/web.log" | tail -n 3 || true
       - name: Core tests and stable source clock
         working-directory: source
