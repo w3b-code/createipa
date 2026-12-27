@@ -1,0 +1,64 @@
+name: Native HLS bounded input gate (private source)
+on:
+  push:
+    branches: [test/native-hls-network]
+    paths: ['.github/workflows/native-hls-network.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-hls-network
+  cancel-in-progress: true
+env:
+  SOURCE_REPO: w3b-code/anixart
+  SOURCE_REF: ca3022ff3a2561c76f9fb57a0d28f69e0ed708da
+jobs:
+  verify:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Confirm private source
+        env:
+          GH_TOKEN: ${{ secrets.ANIXART_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$SOURCE_REPO" --jq .private 2>/dev/null)" = true
+      - name: Checkout pinned private candidate
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.ANIXART_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Compile strict Swift portable input gate
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+          swiftc -swift-version 6 -O Sources/Core/NativeHLSNetwork.swift tools/stable-clock/CheckNativeHLSNetwork.swift -o "$RUNNER_TEMP/native-hls-test" > "$RUNNER_TEMP/native-hls-compile.log" 2>&1 || {
+            grep -E '^(Sources/Core/NativeHLSNetwork.swift|tools/stable-clock/CheckNativeHLSNetwork.swift):[[:digit:]]+:[[:digit:]]+: error:' "$RUNNER_TEMP/native-hls-compile.log" | cut -c1-220 || true
+            exit 1
+          }
+      - name: Run parser and loopback transport invariants
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python3 tools/stable-clock/native_hls_http_fixture.py "$RUNNER_TEMP/native-hls-origin" > "$RUNNER_TEMP/native-hls-server.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            test ! -s "$RUNNER_TEMP/native-hls-origin" || break
+            sleep 0.1
+          done
+          test -s "$RUNNER_TEMP/native-hls-origin"
+          "$RUNNER_TEMP/native-hls-test" "$(cat "$RUNNER_TEMP/native-hls-origin")" > "$RUNNER_TEMP/native-hls-test.log" 2>&1 || {
+            grep -E '(PASS:|FAIL:|Fatal error:)' "$RUNNER_TEMP/native-hls-test.log" | cut -c1-200 | tail -n 10 || true
+            exit 1
+          }
+          grep -E '^PASS:' "$RUNNER_TEMP/native-hls-test.log"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf source "$RUNNER_TEMP/native-hls-"*
