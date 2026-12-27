@@ -11,13 +11,13 @@ concurrency:
   cancel-in-progress: false
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 4abaf011a2916b3202370ef8288df9ff242c6ac7
+  SOURCE_REF: 62090591a7438cf398402d5db00a8b7ce0d96e5b
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
   verify:
     if: ${{ github.event.repository.private == false }}
     runs-on: macos-26-intel
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Confirm free runner and private source
         env:
@@ -92,6 +92,38 @@ jobs:
             echo "::error::Live output gate failed"; exit 1;
           }
           grep -E '^(PASS:|LIMIT:|LIVE_INCONCLUSIVE:|LIVE_METRIC:|LIVE_LIMITATION:)' "$RUNNER_TEMP/stable-clock-live.log"
+      - name: Compile actual bounded local player backend
+        working-directory: source
+        run: |
+          set -euo pipefail
+          swiftc -parse-as-library -I tools/stable-clock Sources/App/NativeSampleEpisode.swift tools/stable-clock/CheckBoundedLocalPlayer.swift "$RUNNER_TEMP/stable-clock.o" -o "$RUNNER_TEMP/stable-clock-local" > "$RUNNER_TEMP/stable-clock-local-compile.log" 2>&1 || {
+            grep -E '(NativeSampleEpisode.swift|CheckBoundedLocalPlayer.swift):[[:digit:]]+:[[:digit:]]+: error:' "$RUNNER_TEMP/stable-clock-local-compile.log" | cut -c1-220 || true
+            echo "::error::Actual local backend compilation failed"; exit 1;
+          }
+      - name: Generate long synthetic H264 AAC local fixture
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg > "$RUNNER_TEMP/stable-clock-brew.log" 2>&1
+          export AUDIO_RATE="$(swift -e 'import AVFoundation; print(Int(AVAudioEngine().outputNode.outputFormat(forBus:0).sampleRate))')"
+          python3 - <<'PY'
+          import os,subprocess
+          rate=int(os.environ["AUDIO_RATE"])
+          assert rate in (44100,48000)
+          path=os.environ["RUNNER_TEMP"]+"/stable-clock-fixture.mp4"
+          vf=",".join(f"drawbox=x={i%4*16}:y={i//4*16}:w=16:h=16:color=white:t=fill:enable='bitand(n,{1<<i})'" for i in range(16))
+          subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","color=c=black:s=64x64:r=24","-f","lavfi","-i",f"sine=frequency=440:sample_rate={rate}","-vf",vf,"-af","volume=4","-t","205","-c:v","libx264","-preset","ultrafast","-profile:v","baseline","-pix_fmt","yuv420p","-c:a","aac","-ac","2","-movflags","+faststart",path],check=True)
+          print("PASS: generated episode-length fixture at matching hardware rate",rate)
+          PY
+      - name: Two actual live local decoder and displayed video trials
+        run: |
+          set -euo pipefail
+          for i in 1 2; do
+            "$RUNNER_TEMP/stable-clock-local" "$RUNNER_TEMP/stable-clock-fixture.mp4" > "$RUNNER_TEMP/stable-clock-local-$i.log" 2>&1 || {
+              grep -E '^(PASS:|FAIL:|LIMIT:)' "$RUNNER_TEMP/stable-clock-local-$i.log" | tail -n 25 || true
+              echo "::error::Actual local backend gate failed (trial $i)"; exit 1;
+            }
+            grep -E '^(PASS:|LIMIT:)' "$RUNNER_TEMP/stable-clock-local-$i.log"
+          done
       - name: Remove private runner files
         if: always()
         run: rm -rf source "$RUNNER_TEMP/stable-clock-"*
