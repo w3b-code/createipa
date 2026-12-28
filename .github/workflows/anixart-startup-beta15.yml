@@ -1,4 +1,4 @@
-name: Anixart 0.9.15 beta 1 playback tests and private IPA
+name: Anixart 0.9.15 beta 1 autoskip tests and private IPA
 on:
   push:
     branches: [test/anixart-startup-beta15]
