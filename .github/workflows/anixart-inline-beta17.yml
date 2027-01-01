@@ -488,3 +488,5 @@ jobs:
       - name: Remove private runner files
         if: always()
         run: rm -rf source "$RUNNER_TEMP/private-beta" "$RUNNER_TEMP/AnixartIOS.xcarchive" "$RUNNER_TEMP/AnixartDerivedData" "$RUNNER_TEMP/skip-track-check" "$RUNNER_TEMP/resume-cache-simulator" "$RUNNER_TEMP/native-gate-sim" "$RUNNER_TEMP/native-gate-host" "$RUNNER_TEMP/native-test.mp4" "$RUNNER_TEMP/check-resume-cache" "$RUNNER_TEMP"/*.log
+
+# Free macOS CI enabled for pinned 0.9.17 candidate.
