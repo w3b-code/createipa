@@ -1,4 +1,4 @@
-name: Anixart 0.9.16 beta 1 enhanced-startup tests and private IPA
+name: Anixart 0.9.16 beta 1 enhanced-startup, frame translation tests and private IPA
 on:
   push:
     branches: [test/anixart-startup-beta16]
@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: a1f071df60bf1933d70d3d984efb69726bcdf69b
+  SOURCE_REF: 49b829038c71e9ae291355fa417f355308f96b87
   RELEASE_TAG: v0.9.16-beta.1
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
@@ -411,6 +411,9 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist" | grep -qx 100
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist" | grep -qx com.example.AnixartPersonal
           lipo "$app/AnixartIOS" -verify_arch arm64
+          # Translation is gated by availability; old iOS must not strongly
+          # load this framework at launch.
+          otool -l "$app/AnixartIOS" | awk '/cmd LC_LOAD_WEAK_DYLIB/{weak=1;next} /cmd LC_/{weak=0} /name .*Translation\.framework\/Translation/{if(weak) ok=1} END{exit !ok}' || { echo "::error::Translation must be weak-linked for iOS 16/17"; exit 1; }
           if find "$app" -iname '*native*verification*' | grep -q .; then echo "::error::debug fixture in Release"; exit 1; fi
           if find "$app" \( -iname '*torrent*' -o -iname '*vlc*' \) | grep -q .; then exit 1; fi
           if otool -L "$app/AnixartIOS" | grep -Ei 'vlc|torrent|MediaMux|/usr/lib/swift/libswift(WebKit|SwiftUICore)\.dylib' >/dev/null; then exit 1; fi
