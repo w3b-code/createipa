@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   SOURCE_REPO: w3b-code/anixart
-  SOURCE_REF: 4ddd3ef9e6ddc8161de97794ab2637e1a9e650a0
+  SOURCE_REF: 09864a466125015835694822051153aefd30ff84
   RELEASE_TAG: v0.9.19-beta.1
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
 jobs:
@@ -73,6 +73,7 @@ jobs:
             grep -E 'Executed [0-9]+ tests, with [0-9]+ failures' "$RUNNER_TEMP/native-core.log" | tail -n 5 || true
             grep -Eo "Test Case '[^']+' failed" "$RUNNER_TEMP/native-core.log" | head -n 15 || true
             grep -E 'FrameTextRecognitionTests.swift:[0-9]+: error:' "$RUNNER_TEMP/native-core.log" | sed -E 's#^.*(/Tests/)#\1#' | cut -c1-350 | head -n 25 || true
+            grep -E "TINY_OCR_DIAGNOSTIC:" "$RUNNER_TEMP/native-core.log" | cut -c1-220 | head -n 40 || true
             echo "::error::Core tests failed"; exit 1
           fi
           grep -E 'Executed [0-9]+ tests, with 0 failures' "$RUNNER_TEMP/native-core.log" | tail -n 5
